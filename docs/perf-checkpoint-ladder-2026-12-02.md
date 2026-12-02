@@ -47,7 +47,8 @@ System+Tools 前綴，仍然只能整段冷算。
 ```
 [ember] kv diag: ram_slots=5 ram_hit=1667 lcp=6600 lcp_slot=0 lcp_entry_len=11940 \
   diverge_pos=6600 region=user disk_prefix=1667 disk_probe_ms=0.5 disk_load_ms=-1.0 \
-  disk_loaded=0 anchor=1667 anchor_cached=1 ladder=-1 ladder_slot=-1
+  disk_read=0 restore_src=ram anchor=1667 anchor_hit=1 anchor_protected=1 \\
+  slots_avail=7 promoted=0 ladder=-1 ladder_slot=-1 ladder_note=-
 ```
 
 | 欄位 | 意義 |
@@ -57,9 +58,11 @@ System+Tools 前綴，仍然只能整段冷算。
 | `diverge_pos` | 首次分歧的 token 位置；`-1` 表示該 slot 完全是前綴 |
 | `region` | 分歧點所在區塊：`system` / `user` / `tool`（User 區內 `<tool_result>`）/ `assistant` |
 | `disk_prefix` / `disk_probe_ms` | 磁碟快取最長可用前綴與查詢耗時 |
-| `disk_load_ms` / `disk_loaded` | 磁碟快照載入耗時（`-1` = 沒有載入） |
-| `anchor` / `anchor_cached` | 本提示詞的 System+Tools 錨點位置，以及 RAM 是否已有該錨點 |
-| `ladder` / `ladder_slot` | 本次要在 prefill 途中保存的 rung |
+| `disk_load_ms` / `disk_read` | 磁碟快照載入耗時（`-1` = 沒有載入）與是否成功讀入 |
+| `restore_src` | 實際採用的還原來源（`ram`/`disk`/`none`；磁碟需 metadata commit＋pin 都成功才算） |
+| `anchor` / `anchor_hit` / `anchor_protected` | 錨點位置、是否有可還原的錨點命中、該 RAM 錨點是否受淘汰保護（兩者分開回報） |
+| `slots_avail` / `promoted` | 規劃當下可取得的槽數、冷提示詞是否升級為完整 prompt 快照 |
+| `ladder` / `ladder_slot` / `ladder_note` | 本次 rung 與未排定原因（`rung_unsupported`、`single_slot`…） |
 
 淘汰時另印：
 
@@ -78,6 +81,8 @@ System+Tools 前綴，仍然只能整段冷算。
 | `EMBER_KV_ANCHOR_PROTECT` | `2` | 同時保護的錨點數；`0` = 不保護 |
 | `EMBER_VALIDATE_LADDER_POS` | `n/2` 取奇數 | `--validate-prompt` 的 rung 位置 |
 | `EMBER_VALIDATE_SKIP_LADDER` | 未設 | 設為非 0 時略過 ladder 驗證 |
+| `EMBER_VALIDATE_CONFIGURED_PREFILL` | 未設 | 驗證器改用設定的 prefill 模式（如 sparse），而非 exact |
+| `EMBER_VALIDATE_LADDER_PERTURB` | 未設 | 負例自測：改動一個非 argmax logit，驗證器必須判定失敗 |
 
 注意：`compose.yaml` 只會轉送列出的變數，若要在容器中調整，必須寫進
 `compose.override.yaml`。
@@ -108,3 +113,20 @@ System+Tools 前綴，仍然只能整段冷算。
   `</think>…`，和本回合結尾的 `<think>` 不同，所以完整 prompt 快照在下一回合
   只能用到 `n-1` 個 token（原本就有的行為；錨點仍可用）。
 - resident continuous batching 路徑會忽略 rung（`ladder_saved=false`，slot 會被釋放）。
+
+## 5. Codex review 修正（9081b67、4123f81）
+
+- 主快照與 rung 在同一個 `state_lock` 臨界區內由 `ember_kv_plan_snapshots()`
+  規劃並 reserve。冷提示詞只有在「生成路徑支援 rung（非 resident batching，
+  `ember_backend_supports_ladder()`）且確定可取得兩槽」時才升級；否則保留原本
+  單槽 COLD 錨點，不會為拿不到的 rung 先淘汰有效 entry。
+- 早期 rung 不帶 DSpark 特徵列；還原後若 window 會是「非空但殘缺」，該請求改走
+  target-only AR（`deepseek4_spec_window.h`，log：`[ds4-spec] restored feature
+  window incomplete ... -> target-only AR`）。
+- `--validate-prompt` 的總判定納入 logits 位元一致（`validate_logits.h`）與
+  「早期 rung + 短且不同 suffix」DSpark 腿。
+- 在 sparse 模式（`EMBER_VALIDATE_CONFIGURED_PREFILL=1`）下，rung replay 與同切分
+  冷算仍位元一致，但與「不切分」的冷算 logits 會不同（maxdiff 約 2～3）：近似
+  prefill 的 chunk 切點本來就會影響數值（既有 inline 快照的切點也一樣）。另外
+  既有的「新跑 DSpark」腿在 sparse 下與 AR baseline 不一致（第 17～21 個 token），
+  該腿不經過 ladder 程式碼，屬既有行為。
