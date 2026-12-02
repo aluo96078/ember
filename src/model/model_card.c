@@ -35,7 +35,7 @@ static void defaults(ember_model_card *c) {
         "Considering the limited time by the user, I have to give the solution "
         "based on the thinking directly now.\n</think>\n\n");
     c->tiers.low = 4096;   c->tiers.medium = 8192;  c->tiers.high = 16384;
-    c->tiers.xhigh = 24576; c->tiers.max = 32768;
+    c->tiers.xhigh = 24576; c->tiers.max = 32768;   c->tiers.ultra = 32768;
     // DeepSeek-V4-Flash source-card defaults. These are also the safe fallback
     // when the sidecar is absent or malformed, matching this server's single-
     // architecture scope.
@@ -92,10 +92,15 @@ bool ember_model_card_load(ember_model_card *card, const char *path) {
             ember_json_get(t, "medium"), card->tiers.medium, 0);
         card->tiers.high = card_int(
             ember_json_get(t, "high"), card->tiers.high, 0);
-        card->tiers.xhigh = card_int(
-            ember_json_get(t, "x-high"), card->tiers.xhigh, 0);
+        const ember_json *xh = ember_json_get(t, "x-high");
+        if (!xh) xh = ember_json_get(t, "xhigh");
+        card->tiers.xhigh = card_int(xh, card->tiers.xhigh, 0);
         card->tiers.max = card_int(
             ember_json_get(t, "max"), card->tiers.max, 0);
+        // Legacy 5-tier cards omit "ultra": inherit "max" instead of keeping
+        // the hardcoded fallback above a smaller custom card's max tier.
+        card->tiers.ultra = card_int(
+            ember_json_get(t, "ultra"), card->tiers.max, 0);
     }
     const ember_json *s = ember_json_get(v, "sampling");
     if (s && s->type == EMBER_JSON_OBJECT) {
@@ -140,12 +145,28 @@ static int tier_for(const ember_model_card *c, const char *effort) {
     if (strcmp(effort, "x-high") == 0 || strcmp(effort, "xhigh") == 0)
         return c->tiers.xhigh;
     if (strcmp(effort, "max") == 0)    return c->tiers.max;
+    if (strcmp(effort, "ultra") == 0)  return c->tiers.ultra;
     return c->tiers.high;
+}
+
+int ember_model_card_default_max_tokens(const ember_model_card *card,
+                                        const char *effort) {
+    if (!card) return 0;
+    if (effort &&
+        (strcmp(effort, "x-high") == 0 || strcmp(effort, "xhigh") == 0 ||
+         strcmp(effort, "max") == 0 || strcmp(effort, "ultra") == 0)) {
+        return card->complex_problem_max_tokens > card->max_tokens
+            ? card->complex_problem_max_tokens
+            : card->max_tokens;
+    }
+    return card->max_tokens;
 }
 
 int ember_model_card_think_budget(const ember_model_card *card,
                                   const char *effort, int client_max_tokens) {
-    int effective_max = client_max_tokens > 0 ? client_max_tokens : card->max_tokens;
+    int effective_max = client_max_tokens > 0
+        ? client_max_tokens
+        : ember_model_card_default_max_tokens(card, effort);
     int room = effective_max - card->hard_limit_reply_budget;  // reserve for reply
     if (room <= 0) return 0;                                    // no room to think
     int tier = tier_for(card, effort);

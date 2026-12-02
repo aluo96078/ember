@@ -127,6 +127,67 @@ int main(void){
         ember_model_card_free(&c);
         unlink(sampling_path);
     }
+    // 6. 6-tier card with ultra + legacy 5-tier fallback + default_max_tokens
+    {
+        char six_path[] = "/tmp/ember_card_six_XXXXXX";
+        int fd = mkstemp(six_path);
+        CHECK(fd >= 0, "mkstemp six-tier card");
+        const char *json =
+            "{\n"
+            "  \"max_tokens\": 16384,\n"
+            "  \"complex_problem_max_tokens\": 32768,\n"
+            "  \"hard_limit_reply_budget\": 1024,\n"
+            "  \"reasoning_effort_tiers\": {\n"
+            "    \"low\": 768, \"medium\": 4096, \"high\": 8192,\n"
+            "    \"x-high\": 16384, \"max\": 24576, \"ultra\": 32768\n"
+            "  }\n"
+            "}\n";
+        if (fd >= 0) {
+            ssize_t wr = write(fd, json, strlen(json));
+            CHECK(wr == (ssize_t)strlen(json), "write six-tier card");
+            close(fd);
+        }
+        ember_model_card s;
+        CHECK(ember_model_card_load(&s, six_path), "load six-tier card");
+        CHECK(ember_model_card_think_budget(&s, "low", 65536) == 768, "6-tier low=768");
+        CHECK(ember_model_card_think_budget(&s, "medium", 65536) == 4096, "6-tier medium=4096");
+        CHECK(ember_model_card_think_budget(&s, "high", 65536) == 8192, "6-tier high=8192");
+        CHECK(ember_model_card_think_budget(&s, "xhigh", 65536) == 16384, "6-tier xhigh=16384");
+        CHECK(ember_model_card_think_budget(&s, "x-high", 65536) == 16384, "6-tier x-high=16384");
+        CHECK(ember_model_card_think_budget(&s, "max", 65536) == 24576, "6-tier max=24576");
+        CHECK(ember_model_card_think_budget(&s, "ultra", 65536) == 32768, "6-tier ultra=32768");
+        CHECK(ember_model_card_default_max_tokens(&s, NULL) == 16384, "default_max NULL=16384");
+        CHECK(ember_model_card_default_max_tokens(&s, "medium") == 16384, "default_max medium=16384");
+        CHECK(ember_model_card_default_max_tokens(&s, "high") == 16384, "default_max high=16384");
+        CHECK(ember_model_card_default_max_tokens(&s, "xhigh") == 32768, "default_max xhigh=32768");
+        CHECK(ember_model_card_default_max_tokens(&s, "x-high") == 32768, "default_max x-high=32768");
+        CHECK(ember_model_card_default_max_tokens(&s, "max") == 32768, "default_max max=32768");
+        CHECK(ember_model_card_default_max_tokens(&s, "ultra") == 32768, "default_max ultra=32768");
+        CHECK(ember_model_card_think_budget(&s, "low", 0) == 768, "omitted max_tokens low=768");
+        CHECK(ember_model_card_think_budget(&s, "medium", 0) == 4096, "omitted max_tokens medium=4096");
+        CHECK(ember_model_card_think_budget(&s, "high", 0) == 8192, "omitted max_tokens high=8192");
+        CHECK(ember_model_card_think_budget(&s, "xhigh", 0) == 16384, "omitted max_tokens xhigh=16384");
+        CHECK(ember_model_card_think_budget(&s, "max", 0) == 24576, "omitted max_tokens max=24576");
+        CHECK(ember_model_card_think_budget(&s, "ultra", 0) == 31744, "omitted max_tokens ultra=31744");
+        ember_model_card_free(&s);
+        unlink(six_path);
+    }
+    {
+        char five_path[] = "/tmp/ember_card_five_XXXXXX";
+        int fd = mkstemp(five_path);
+        CHECK(fd >= 0, "mkstemp legacy five-tier card");
+        const char *json = "{\"reasoning_effort_tiers\":{\"low\":1,\"medium\":2,\"high\":3,\"x-high\":4,\"max\":5}}";
+        if (fd >= 0) {
+            ssize_t wr = write(fd, json, strlen(json));
+            CHECK(wr == (ssize_t)strlen(json), "write five-tier card");
+            close(fd);
+        }
+        ember_model_card f5;
+        CHECK(ember_model_card_load(&f5, five_path), "load legacy five-tier card");
+        CHECK(f5.tiers.ultra == 5, "legacy five-tier card inherits ultra from max");
+        ember_model_card_free(&f5);
+        unlink(five_path);
+    }
     printf("──────────────────────────────\n  %d passed, %d failed\n",g_pass,g_fail);
     return g_fail?1:0;
 }

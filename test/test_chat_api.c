@@ -684,6 +684,17 @@ static void test_tool_choice_constraints(void) {
     ember_json_free(v);
 }
 
+static void test_ultra_reasoning_effort(void) {
+    const char *body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"ultra\"}";
+    ember_json *v = ember_json_parse(body);
+    ember_chat_request req;
+    CHECK(ember_chat_request_parse(v, &req), "parse ultra effort");
+    CHECK(req.thinking_enabled && req.think_mode == EMBER_THINK_MAX, "ultra resolves to EMBER_THINK_MAX");
+    CHECK(req.reasoning_effort && strcmp(req.reasoning_effort, "ultra") == 0, "ultra effort preserved");
+    ember_chat_request_free(&req);
+    ember_json_free(v);
+}
+
 int main(void) {
     printf("ember chat_api tests\n");
     test_full_request();
@@ -699,6 +710,7 @@ int main(void) {
     test_large_seed_is_exact();
     test_reasoning_budget_alias();
     test_tool_choice_constraints();
+    test_ultra_reasoning_effort();
     printf("──────────────────────────────\n");
     printf("  %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

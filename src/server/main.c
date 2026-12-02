@@ -2416,7 +2416,7 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     int room = n_ctx - n_prompt;
     int want = req->max_tokens_set
         ? (req->max_tokens < 0 ? 0 : req->max_tokens)
-        : srv->card.max_tokens;
+        : ember_model_card_default_max_tokens(&srv->card, req->reasoning_effort);
     if (want < 0) want = 0;
     if (want > room) want = room;
 

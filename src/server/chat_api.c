@@ -74,12 +74,13 @@ invalid:
     return NULL;
 }
 
-// ds4 parse_reasoning_effort_name: none→NONE(off), minimal..xhigh→HIGH, max→MAX.
+// ds4 parse_reasoning_effort_name: none→NONE(off), minimal..xhigh→HIGH, max/ultra→MAX.
 // Returns true if recognized. Unknown strings resolve to HIGH (lenient).
 static bool effort_to_mode(const char *s, ember_think_mode *mode, bool *enabled) {
     if (!s) return false;
     if (strcmp(s, "none") == 0)     { *mode = EMBER_THINK_NONE; *enabled = false; return true; }
-    if (strcmp(s, "max") == 0)      { *mode = EMBER_THINK_MAX;  *enabled = true;  return true; }
+    if (strcmp(s, "max") == 0 || strcmp(s, "ultra") == 0)
+                                    { *mode = EMBER_THINK_MAX;  *enabled = true;  return true; }
     // "x-high" is the spelling used by the model card and by OpenAI; "xhigh"
     // was accepted here historically. Take both, or a request would resolve a
     // think mode here and a different effort tier in model_card.c tier_for().

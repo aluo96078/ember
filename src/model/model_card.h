@@ -14,10 +14,10 @@
 
 typedef struct {
     int    max_tokens;                 // standard combined cap
-    int    complex_problem_max_tokens; // drives x-high/max tiers
+    int    complex_problem_max_tokens; // drives x-high/max/ultra tiers
     int    hard_limit_reply_budget;    // tokens reserved post-</think>
     char  *thinking_terminator_hint;   // injected at the budget edge (owned)
-    struct { int low, medium, high, xhigh, max; } tiers;
+    struct { int low, medium, high, xhigh, max, ultra; } tiers;
     // Request-omission sampler defaults. Keep this surface aligned with the
     // sidecar schema and the backend sampler; otherwise a parsed card value can
     // be silently discarded between startup and generation.
@@ -32,7 +32,13 @@ typedef struct {
 bool ember_model_card_load(ember_model_card *card, const char *path);
 void ember_model_card_free(ember_model_card *card);
 
-// Think-token budget for a request. `effort` is "low".."max" (NULL → "high").
+// Default combined output limit when the caller omits max_tokens.
+// Uses complex_problem_max_tokens for x-high/xhigh/max/ultra when larger than
+// max_tokens so high-effort tiers are not silently clamped below their budget.
+int ember_model_card_default_max_tokens(const ember_model_card *card,
+                                        const char *effort);
+
+// Think-token budget for a request. `effort` is "low".."ultra" (NULL → "high").
 // `client_max_tokens` is the request's max_tokens (0 → use the card's).
 // Returns >= 0; 0 disables thinking (budget too small to leave a reply).
 int ember_model_card_think_budget(const ember_model_card *card,
