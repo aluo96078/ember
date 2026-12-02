@@ -1592,18 +1592,30 @@ __global__ __launch_bounds__(DS4_DECW_THREADS) void ds4_decode_attn_wmma_partial
 
     for (int r0 = r_begin; r0 < r_end; r0 += TR) {
         const int rows = min(TR, r_end - r0);
+        // RDNA3/3.5 WMMA aligns exponents across all 16 K-lanes, so a non-zero
+        // (or Inf/NaN) masked V row perturbs the accumulation even when its
+        // softmax weight is 0.0h. Derive a block-uniform 16-bit row-validity
+        // mask from the L1-cached tile mask; skip all-masked tiles and zero
+        // masked K/V rows on partial boundary tiles so snapshot restores match
+        // zeroed cold KV caches bit-for-bit.
+        const bool lane_valid = (l16 < rows) && (__half2float(mask[r0 + l16]) > -1.0e20f);
+        const unsigned int vb = (unsigned int) (__ballot(lane_valid) & 0xffffu);
+        if (vb == 0u) continue;
         {
             const int qm = wave % MT, kc = wave / MT;
             constexpr int KS = (D / 16) / KCH;
             ds4_float8 sa = (ds4_float8)(0.0f);
+            const bool row_valid = (vb & (1u << l16)) != 0u;
 #pragma unroll 4
             for (int kk = qm * 0 + kc * KS; kk < (kc + 1) * KS; ++kk) {
                 const ds4_half16 a = *(const ds4_half16 *)
                     (qs + (size_t) (qm * 16 + l16) * D + kk * 16);
-                ds4_half16 b;
-                const KV * kr = k + (size_t) min(r0 + l16, n_kv - 1) * D + kk * 16;
+                ds4_half16 b = {};
+                if (row_valid) {
+                    const KV * kr = k + (size_t) (r0 + l16) * D + kk * 16;
 #pragma unroll
-                for (int j = 0; j < 16; ++j) b[j] = (_Float16) (float) kr[j];
+                    for (int j = 0; j < 16; ++j) b[j] = (_Float16) (float) kr[j];
+                }
 #if defined(DS4_HAVE_WMMA)
                 sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, sa);
 #else
@@ -1627,8 +1639,8 @@ __global__ __launch_bounds__(DS4_DECW_THREADS) void ds4_decode_attn_wmma_partial
                 float raw = 0.0f;
 #pragma unroll
                 for (int c = 0; c < KCH; ++c) raw += sc[c * NHEAD * TR + sh * TR + r];
-                const float mv = (r < rows) ? __half2float(mask[r0 + r]) : -1.0e30f;
-                v[t] = mv > -1.0e20f ? raw * scale + mv : DS4_DECW_NEG;
+                const bool r_valid = (vb & (1u << r)) != 0u;
+                v[t] = r_valid ? raw * scale + __half2float(mask[r0 + r]) : DS4_DECW_NEG;
                 tmax = fmaxf(tmax, v[t]);
             }
 #pragma unroll
@@ -1658,9 +1670,17 @@ __global__ __launch_bounds__(DS4_DECW_THREADS) void ds4_decode_attn_wmma_partial
             for (int n = 0; n < APW; ++n) {
                 const int nt = wave * APW + n;
                 ds4_half16 b;
+                if (vb == 0xffffu) {
 #pragma unroll
-                for (int j = 0; j < 16; ++j)
-                    b[j] = (_Float16) (float) k[(size_t) min(r0 + j, n_kv - 1) * D + nt * 16 + l16];
+                    for (int j = 0; j < 16; ++j)
+                        b[j] = (_Float16) (float) k[(size_t) (r0 + j) * D + nt * 16 + l16];
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        b[j] = (vb & (1u << j))
+                            ? (_Float16) (float) k[(size_t) (r0 + j) * D + nt * 16 + l16]
+                            : (_Float16) 0.0f;
+                }
 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[m][n][i] *= av[i];
 #if defined(DS4_HAVE_WMMA)
