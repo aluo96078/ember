@@ -68,8 +68,33 @@ typedef struct {
     int diverge_pos;      // 首次分歧的 token 位置；-1 = 該 entry 完全是前綴
     ember_kv_region diverge_region;  // 分歧點所在區域
     int sys_anchor;       // 本提示詞的 System+Tools 錨點位置（-1 = 無）
-    bool anchor_cached;   // 是否已有恰好覆蓋 sys_anchor 的錨點 entry
+    // 可還原的錨點命中：RAM 有一個長度恰為 sys_anchor 且 token 完全相符的 entry
+    // （不論它是否受淘汰保護）。
+    bool anchor_ram_hit;
+    // 上述命中的 entry 目前是否受錨點淘汰保護（ANCHOR_PROTECT=0 時恆為 false）。
+    bool anchor_protected;
 } ember_kv_diag;
+
+// 一次請求的快照槽規劃（在 state_lock 內一次決定，見 ember_kv_plan_snapshots）。
+typedef struct {
+    ember_kv_evict_reason reason;
+    int  len;
+    int  slot;
+    bool anchor;
+} ember_kv_evict_info;
+
+typedef struct {
+    int  snap_cut;          // 主快照位置（snap_slot < 0 時無效）
+    int  snap_slot;
+    bool snap_cold;         // 主快照是冷錨點（磁碟以 COLD 保存）
+    bool snap_is_sys_anchor;// 主快照恰好是 System+Tools 錨點（RAM 以錨點保護）
+    bool promoted;          // 冷提示詞的主快照升級為完整 prompt
+    int  ladder_cut;        // 階梯 rung 位置（ladder_slot < 0 時無效）
+    int  ladder_slot;
+    int  available;         // 規劃當下可取得的槽數（不需淘汰 pin/reserve 中的 slot）
+    const char *ladder_note;// rung 未排定的原因（"" = 已排定或不需要）
+    ember_kv_evict_info evict[2];  // [0] 主快照、[1] rung 的淘汰紀錄
+} ember_kv_snap_plan;
 
 
 typedef struct {
@@ -149,12 +174,6 @@ int ember_kv_sys_anchor(const ember_kv_cache *c, const int32_t *prompt, int n);
 int ember_kv_ladder_cut(const ember_kv_cache *c, const int32_t *prompt, int n,
                         int restore_len, int snap_cut);
 
-// 啟用 ladder 時的快照切點：冷提示詞（尚無完成回合）原本只能在錨點存一份；
-// 有了階梯檢查點後，錨點交給 ladder rung 保存，主快照改存完整 prompt，
-// 讓同一對話的下一回合可以整段還原。ladder=false 時與 ember_kv_snap_cut 相同。
-int ember_kv_snap_cut_ladder(ember_kv_cache *c, const int32_t *prompt, int n,
-                             bool ladder, int *is_cold_anchor);
-
 // 設定 <tool_result> 的 token 序列（最多 8 個 token；超過則停用 TOOL 判定）。
 void ember_kv_set_tool_open(ember_kv_cache *c, const int32_t *ids, int n);
 
@@ -165,5 +184,27 @@ ember_kv_region ember_kv_region_at(const ember_kv_cache *c,
 // LCP 診斷（不修改 LRU）。
 void ember_kv_diagnose(const ember_kv_cache *c, const int32_t *prompt, int n,
                        ember_kv_diag *out);
+
+// ember_kv_lookup + ember_kv_diagnose 合併成一次逐 entry 掃描（state_lock 內
+// 只掃一遍 token）。diag 可為 NULL。
+void ember_kv_lookup_diag(ember_kv_cache *c, const int32_t *prompt, int n,
+                          int *slot_out, int *len_out, ember_kv_diag *diag);
+
+// 目前可由 ember_kv_reserve 取得的槽數：未被 reserve、未被 pin 的 slot
+// （空槽或可淘汰 entry 占用的槽）。>= k 時連續 k 次 reserve 保證成功。
+int ember_kv_available_slots(const ember_kv_cache *c);
+
+// 在同一臨界區內決定主快照與階梯 rung，並完成 reserve：
+//  - ladder_enabled：EMBER_KV_LADDER 策略開關；
+//  - rung_supported：實際生成路徑是否支援 rung（resident batching 不支援）；
+//  - 冷提示詞只有在「支援 rung 且確定可取得兩槽」時才把主快照升級為完整
+//    prompt 並由 rung 保存錨點；否則保留原本單槽的 COLD 錨點，
+//    不會為了一個拿不到的 rung 先淘汰任何有效 entry；
+//  - 若還原長度已覆蓋冷錨點，則只用一槽直接存完整 prompt。
+// 呼叫端必須持有保護 c 的鎖。
+void ember_kv_plan_snapshots(ember_kv_cache *c, const int32_t *prompt, int n,
+                             int restore_len, int restore_slot,
+                             bool ladder_enabled, bool rung_supported,
+                             ember_kv_snap_plan *plan);
 
 #endif  // EMBER_KV_CACHE_H

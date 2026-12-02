@@ -245,6 +245,11 @@ typedef struct {
     int    ladder_tokens;
     double ladder_logit_maxdiff;       // replay vs 同切分冷算（-1 = 未比較）
     double ladder_cold_logit_maxdiff;  // replay vs 未切分 baseline（參考用）
+    bool   ladder_cold_logits_exact;   // replay vs 未切分 baseline 位元一致
+    // 早期 rung + 短且不同的 suffix 走 DSpark 路徑：必須退回 AR 且與冷算一致。
+    bool   ladder_spec_checked;
+    bool   ladder_spec_ran;
+    bool   ladder_spec_ok;
     char   detail[192];
 } ember_validation_report;
 
@@ -302,6 +307,9 @@ typedef enum {
 } ember_kv_save_reason;
 
 bool ember_backend_disk_enabled(const ember_backend *b);
+// 實際生成路徑是否支援 Checkpoint 階梯 rung（ember_gen_request.ladder_*）。
+// resident continuous batching 路徑目前會忽略 rung，回傳 false。
+bool ember_backend_supports_ladder(const ember_backend *b);
 // Longest prefix of `prompt` present on disk, or 0.
 int  ember_backend_disk_prefix(ember_backend *b, const int32_t *prompt, int n);
 // Load the disk snapshot for prompt[0:len] into `slot`. Returns true on hit.

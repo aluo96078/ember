@@ -30,26 +30,7 @@ static bool is_prefix(const int32_t *a, int alen, const int32_t *b, int blen) {
 
 void ember_kv_lookup(ember_kv_cache *c, const int32_t *prompt, int n,
                      int *slot_out, int *len_out) {
-    if (!slot_out || !len_out) return;
-    if (!c || n < 0 || (n > 0 && !prompt)) {
-        *slot_out = -1;
-        *len_out = 0;
-        return;
-    }
-    int best = -1, best_len = 0;
-    for (int i = 0; i < c->n_entries; i++) {
-        ember_kv_entry *e = &c->entries[i];
-        if (e->len == 0 || e->len > n || e->len <= best_len) continue;
-        if (is_prefix(e->ids, e->len, prompt, n)) { best = i; best_len = e->len; }
-    }
-    if (best >= 0) {
-        c->entries[best].lru = ++c->lru_counter;
-        *slot_out = c->entries[best].slot;
-        *len_out = best_len;
-    } else {
-        *slot_out = -1;
-        *len_out = 0;
-    }
+    ember_kv_lookup_diag(c, prompt, n, slot_out, len_out, NULL);
 }
 
 bool ember_kv_pin(ember_kv_cache *c, int slot) {
@@ -309,19 +290,6 @@ int ember_kv_ladder_cut(const ember_kv_cache *c, const int32_t *prompt, int n,
     return a;
 }
 
-int ember_kv_snap_cut_ladder(ember_kv_cache *c, const int32_t *prompt, int n,
-                             bool ladder, int *is_cold_anchor) {
-    int cold = 0;
-    int cut = ember_kv_snap_cut(c, prompt, n, &cold);
-    if (ladder && cold && cut > 0 && n > cut &&
-        ember_kv_sys_anchor(c, prompt, n) > 0) {
-        cut = n;      // 主快照 = 完整 prompt
-        cold = 0;     // 錨點改由 ladder rung（COLD）保存
-    }
-    if (is_cold_anchor) *is_cold_anchor = cold;
-    return cut;
-}
-
 void ember_kv_set_tool_open(ember_kv_cache *c, const int32_t *ids, int n) {
     if (!c) return;
     c->n_tool_open_ids = 0;
@@ -365,7 +333,7 @@ ember_kv_region ember_kv_region_at(const ember_kv_cache *c,
     // User 區塊：若區塊內（User 之後、pos 之前）出現 <tool_result> 序列則為 TOOL。
     const int m = c->n_tool_open_ids;
     if (m > 0) {
-        for (int i = last_user + 1; i + m <= pos; i++) {
+        for (int i = last_user + 1; i <= pos - m; i++) {
             if (memcmp(prompt + i, c->tool_open_ids,
                        (size_t)m * sizeof(int32_t)) == 0)
                 return EMBER_KV_REGION_TOOL;
@@ -374,39 +342,160 @@ ember_kv_region ember_kv_region_at(const ember_kv_cache *c,
     return EMBER_KV_REGION_USER;
 }
 
-void ember_kv_diagnose(const ember_kv_cache *c, const int32_t *prompt, int n,
-                       ember_kv_diag *out) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    out->best_lcp_slot = -1;
-    out->diverge_pos = -1;
-    out->sys_anchor = -1;
-    if (!c || !prompt || n <= 0) return;
-    out->sys_anchor = ember_kv_sys_anchor(c, prompt, n);
+// 共用掃描：每個 entry 只逐 token 比對一次，同時得到 LCP 診斷與
+// 「完整前綴」命中（LCP == entry 長度即為前綴）。回傳命中的 entry index。
+static int scan_entries(const ember_kv_cache *c, const int32_t *prompt, int n,
+                        ember_kv_diag *out) {
+    ember_kv_diag local;
+    ember_kv_diag *d = out ? out : &local;
+    memset(d, 0, sizeof(*d));
+    d->best_lcp_slot = -1;
+    d->diverge_pos = -1;
+    d->sys_anchor = -1;
+    if (!c || !prompt || n <= 0) return -1;
+    if (out) d->sys_anchor = ember_kv_sys_anchor(c, prompt, n);
     int best = -1, best_lcp = -1;
+    int hit = -1, hit_len = 0;
     for (int i = 0; i < c->n_entries; i++) {
         const ember_kv_entry *e = &c->entries[i];
         if (!e->ids || e->len <= 0) continue;
-        out->n_entries++;
+        d->n_entries++;
         const int lim = e->len < n ? e->len : n;
         int k = 0;
         while (k < lim && e->ids[k] == prompt[k]) k++;
+        if (k == e->len && e->len > hit_len) {   // 完整前綴命中
+            hit = i;
+            hit_len = e->len;
+        }
+        if (!out) continue;
         // 同 LCP 時偏好較短（完全是前綴）的 entry。
         if (k > best_lcp ||
             (k == best_lcp && best >= 0 && e->len < c->entries[best].len)) {
             best = i;
             best_lcp = k;
         }
-        if (e->anchor && out->sys_anchor > 0 && e->len == out->sys_anchor &&
-            k == e->len)
-            out->anchor_cached = true;
+        if (d->sys_anchor > 0 && e->len == d->sys_anchor && k == e->len) {
+            d->anchor_ram_hit = true;
+            if (e->anchor) d->anchor_protected = true;
+        }
     }
-    if (best < 0) return;
-    out->best_lcp = best_lcp;
-    out->best_lcp_len = c->entries[best].len;
-    out->best_lcp_slot = c->entries[best].slot;
-    if (best_lcp < c->entries[best].len) {
-        out->diverge_pos = best_lcp;
-        out->diverge_region = ember_kv_region_at(c, prompt, n, best_lcp);
+    if (out && best >= 0) {
+        d->best_lcp = best_lcp;
+        d->best_lcp_len = c->entries[best].len;
+        d->best_lcp_slot = c->entries[best].slot;
+        if (best_lcp < c->entries[best].len) {
+            d->diverge_pos = best_lcp;
+            d->diverge_region = ember_kv_region_at(c, prompt, n, best_lcp);
+        }
+    }
+    return hit;
+}
+
+void ember_kv_diagnose(const ember_kv_cache *c, const int32_t *prompt, int n,
+                       ember_kv_diag *out) {
+    if (!out) return;
+    (void)scan_entries(c, prompt, n, out);
+}
+
+void ember_kv_lookup_diag(ember_kv_cache *c, const int32_t *prompt, int n,
+                          int *slot_out, int *len_out, ember_kv_diag *diag) {
+    if (!slot_out || !len_out) return;
+    *slot_out = -1;
+    *len_out = 0;
+    if (!c || n < 0 || (n > 0 && !prompt)) {
+        if (diag) scan_entries(NULL, NULL, 0, diag);
+        return;
+    }
+    int hit = scan_entries(c, prompt, n, diag);
+    if (hit >= 0) {
+        c->entries[hit].lru = ++c->lru_counter;
+        *slot_out = c->entries[hit].slot;
+        *len_out = c->entries[hit].len;
+    }
+}
+
+int ember_kv_available_slots(const ember_kv_cache *c) {
+    if (!c) return 0;
+    int k = 0;
+    for (int s = 0; s < c->cap; s++)
+        if (!c->reserved[s] && c->pins[s] == 0) k++;
+    return k;
+}
+
+static int plan_reserve(ember_kv_cache *c, ember_kv_evict_info *ev,
+                        int avoid_a, int avoid_b) {
+    int slot = ember_kv_reserve(c);
+    ev->reason = c->last_evict_reason;
+    ev->len = c->last_evict_len;
+    ev->slot = c->last_evict_slot;
+    ev->anchor = c->last_evict_anchor;
+    if (slot >= 0 && (slot == avoid_a || slot == avoid_b)) {
+        ember_kv_release(c, slot);   // 防禦：絕不與來源／另一個快照共用槽
+        slot = -1;
+    }
+    return slot;
+}
+
+void ember_kv_plan_snapshots(ember_kv_cache *c, const int32_t *prompt, int n,
+                             int restore_len, int restore_slot,
+                             bool ladder_enabled, bool rung_supported,
+                             ember_kv_snap_plan *plan) {
+    if (!plan) return;
+    memset(plan, 0, sizeof(*plan));
+    plan->snap_cut = -1;
+    plan->snap_slot = -1;
+    plan->ladder_cut = -1;
+    plan->ladder_slot = -1;
+    plan->ladder_note = "";
+    if (!c || !prompt || n <= 0) return;
+    plan->available = ember_kv_available_slots(c);
+
+    int cold = 0;
+    int cut = ember_kv_snap_cut(c, prompt, n, &cold);
+    const int anchor = ember_kv_sys_anchor(c, prompt, n);
+    int rung = -1;
+    if (ladder_enabled && cold && cut > 0 && n > cut && anchor > 0) {
+        if (restore_len >= cut) {
+            // 冷錨點已被還原的前綴覆蓋：一槽直接存完整 prompt，不損失錨點。
+            cut = n;
+            cold = 0;
+            plan->promoted = true;
+        } else if (!rung_supported) {
+            plan->ladder_note = "rung_unsupported";
+        } else if (plan->available < 2) {
+            plan->ladder_note = "single_slot";
+        } else {
+            rung = ember_kv_ladder_cut(c, prompt, n, restore_len, n);
+            if (rung > 0) {
+                cut = n;
+                cold = 0;
+                plan->promoted = true;
+            } else {
+                plan->ladder_note = "no_rung";
+            }
+        }
+    } else if (ladder_enabled && !cold && cut > restore_len) {
+        // 暖提示詞：還原長度未覆蓋錨點時，另外加一個 rung（需兩槽）。
+        int want = ember_kv_ladder_cut(c, prompt, n, restore_len, cut);
+        if (want > 0) {
+            if (!rung_supported) plan->ladder_note = "rung_unsupported";
+            else if (plan->available < 2) plan->ladder_note = "single_slot";
+            else rung = want;
+        }
+    }
+
+    if (cut > restore_len && cut > 0 && cut <= n) {
+        plan->snap_slot = plan_reserve(c, &plan->evict[0], restore_slot, -1);
+        if (plan->snap_slot >= 0) {
+            plan->snap_cut = cut;
+            plan->snap_cold = cold != 0;
+            plan->snap_is_sys_anchor = cut == anchor;
+        }
+    }
+    if (rung > 0 && plan->snap_slot >= 0) {
+        plan->ladder_slot = plan_reserve(c, &plan->evict[1], restore_slot,
+                                         plan->snap_slot);
+        if (plan->ladder_slot >= 0) plan->ladder_cut = rung;
+        else plan->ladder_note = "reserve_failed";
     }
 }

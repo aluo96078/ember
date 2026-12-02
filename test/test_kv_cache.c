@@ -279,7 +279,7 @@ static void test_mid_divergence_restores_nearest_checkpoint(void) {
     ember_kv_diagnose(&c, q, n, &d);
     CHECK(d.best_lcp == 15 && d.best_lcp_slot == sf && d.diverge_pos == 15,
           "診斷指出最長 LCP 來自完整快照（但不可截斷使用）");
-    CHECK(d.anchor_cached, "診斷回報錨點已在 RAM");
+    CHECK(d.anchor_ram_hit && d.anchor_protected, "診斷回報錨點已在 RAM 且受保護");
 
     // compaction 後：system+tools 相同，之後完全不同 → 仍命中錨點
     int32_t comp[] = {100,101,102,103,104,105, U, 900, 901, 902, A};
@@ -357,23 +357,164 @@ static void test_anchor_protection_disabled(void) {
     ember_kv_free(&c);
 }
 
-static void test_snap_cut_ladder_promotes_cold_prompt(void) {
+static void test_plan_promotes_cold_prompt_with_two_slots(void) {
     ember_kv_cache c;
     ember_kv_init(&c, 8, U, A, E);
     c.anchor_min = 3;
     // 冷提示詞：[S S S S U q q A]（單回合，結尾是生成提示）
     int32_t p[] = {100, 101, 102, 103, U, 200, 201, A};
-    int cold = -1;
-    CHECK(ember_kv_snap_cut_ladder(&c, p, 8, false, &cold) == 4 && cold == 1,
-          "停用 ladder：冷提示詞仍只存錨點（原行為）");
-    CHECK(ember_kv_snap_cut_ladder(&c, p, 8, true, &cold) == 8 && cold == 0,
-          "啟用 ladder：主快照改存完整 prompt");
-    CHECK(ember_kv_ladder_cut(&c, p, 8, 0, 8) == 4,
-          "錨點改由 ladder rung 保存");
-    // 已有完成回合的暖提示詞不受影響
+    ember_kv_snap_plan pl;
+    ember_kv_plan_snapshots(&c, p, 8, 0, -1, false, true, &pl);
+    CHECK(pl.snap_cut == 4 && pl.snap_cold && pl.ladder_slot < 0 &&
+          !pl.promoted && pl.snap_is_sys_anchor,
+          "停用 ladder：冷提示詞仍只存 COLD 錨點（原行為）");
+    ember_kv_release(&c, pl.snap_slot);
+    ember_kv_plan_snapshots(&c, p, 8, 0, -1, true, true, &pl);
+    CHECK(pl.promoted && pl.snap_cut == 8 && !pl.snap_cold &&
+          pl.ladder_cut == 4 && pl.ladder_slot >= 0 &&
+          pl.ladder_slot != pl.snap_slot,
+          "支援 rung 且兩槽可用：主快照升級為完整 prompt、錨點交給 rung");
+    ember_kv_release(&c, pl.snap_slot);
+    ember_kv_release(&c, pl.ladder_slot);
+    // 暖提示詞切點不變（完整 prompt），還原已覆蓋錨點時不加 rung
     int32_t w[] = {100, 101, 102, 103, U, 200, A, 300, E, U, 201, A};
-    CHECK(ember_kv_snap_cut_ladder(&c, w, 12, true, &cold) == 12 && cold == 0,
-          "暖提示詞切點不變（完整 prompt）");
+    ember_kv_plan_snapshots(&c, w, 12, 6, -1, true, true, &pl);
+    CHECK(pl.snap_cut == 12 && !pl.snap_cold && pl.ladder_slot < 0,
+          "暖提示詞：完整 prompt、錨點已覆蓋不加 rung");
+    ember_kv_release(&c, pl.snap_slot);
+    ember_kv_free(&c);
+}
+
+static void test_plan_batch_mode_keeps_cold_anchor(void) {
+    ember_kv_cache c;
+    ember_kv_init(&c, 8, U, A, E);
+    c.anchor_min = 3;
+    int32_t p[] = {100, 101, 102, 103, U, 200, 201, A};
+    ember_kv_snap_plan pl;
+    ember_kv_plan_snapshots(&c, p, 8, 0, -1, true, false, &pl);
+    CHECK(!pl.promoted && pl.snap_cut == 4 && pl.snap_cold &&
+          pl.ladder_slot < 0 && strcmp(pl.ladder_note, "rung_unsupported") == 0,
+          "resident batching（不支援 rung）：保留單槽 COLD 錨點，不升級");
+    ember_kv_release(&c, pl.snap_slot);
+    // 暖提示詞在 batch 模式也不排 rung
+    int32_t w[] = {100, 101, 102, 103, U, 200, A, 300, E, U, 201, A};
+    ember_kv_plan_snapshots(&c, w, 12, 0, -1, true, false, &pl);
+    CHECK(pl.snap_cut == 12 && pl.ladder_slot < 0 &&
+          strcmp(pl.ladder_note, "rung_unsupported") == 0,
+          "batch 模式暖提示詞只存主快照");
+    ember_kv_release(&c, pl.snap_slot);
+    ember_kv_free(&c);
+}
+
+static void test_plan_capacity_one_keeps_cold_anchor(void) {
+    ember_kv_cache c;
+    ember_kv_init(&c, 1, U, A, E);   // 容量 1
+    c.anchor_min = 3;
+    int32_t old[] = {900, 901, 902};
+    int s0 = ember_kv_reserve(&c);
+    ember_kv_commit(&c, s0, old, 3);
+    int32_t p[] = {100, 101, 102, 103, U, 200, 201, A};
+    ember_kv_snap_plan pl;
+    ember_kv_plan_snapshots(&c, p, 8, 0, -1, true, true, &pl);
+    CHECK(pl.available == 1 && !pl.promoted && pl.snap_cut == 4 &&
+          pl.snap_cold && pl.ladder_slot < 0 &&
+          strcmp(pl.ladder_note, "single_slot") == 0,
+          "容量 1：保留原本的單槽 COLD 錨點");
+    CHECK(pl.evict[0].reason == EMBER_KV_EVICT_LEAF_LRU &&
+          pl.evict[1].reason == EMBER_KV_EVICT_NONE,
+          "只淘汰主快照需要的一槽，不為 rung 多淘汰");
+    ember_kv_release(&c, pl.snap_slot);
+    ember_kv_free(&c);
+}
+
+static void test_plan_pinned_down_to_one_slot(void) {
+    ember_kv_cache c;
+    ember_kv_init(&c, 3, U, A, E);
+    c.anchor_min = 3;
+    int32_t a[] = {1, 2}, b[] = {3, 4}, d[] = {5, 6};
+    int sa = ember_kv_reserve(&c); ember_kv_commit(&c, sa, a, 2);
+    int sb = ember_kv_reserve(&c); ember_kv_commit(&c, sb, b, 2);
+    int sd = ember_kv_reserve(&c); ember_kv_commit(&c, sd, d, 2);
+    // 其他請求 pin 住兩個槽 → 只剩 1 槽可用
+    CHECK(ember_kv_pin(&c, sa) && ember_kv_pin(&c, sb), "其他請求 pin 兩槽");
+    int32_t p[] = {100, 101, 102, 103, U, 200, 201, A};
+    ember_kv_snap_plan pl;
+    ember_kv_plan_snapshots(&c, p, 8, 0, -1, true, true, &pl);
+    CHECK(pl.available == 1 && !pl.promoted && pl.snap_cut == 4 &&
+          pl.snap_cold && pl.snap_slot == sd && pl.ladder_slot < 0,
+          "被 pin 到只剩 1 槽：保留 COLD 錨點，且只淘汰一個 entry");
+    int slot = -1, len = 0;
+    ember_kv_lookup(&c, a, 2, &slot, &len);
+    CHECK(slot == sa, "pin 住的有效快照未被淘汰");
+    ember_kv_lookup(&c, b, 2, &slot, &len);
+    CHECK(slot == sb, "pin 住的有效快照未被淘汰（2）");
+    ember_kv_release(&c, pl.snap_slot);
+    ember_kv_unpin(&c, sa); ember_kv_unpin(&c, sb);
+
+    // 全部被 pin/reserve：拿不到任何槽，什麼都不淘汰
+    CHECK(ember_kv_pin(&c, sa) && ember_kv_pin(&c, sb), "re-pin");
+    int r = ember_kv_reserve(&c);
+    CHECK(r >= 0, "reserve 最後一槽");
+    int before = c.n_entries;
+    ember_kv_plan_snapshots(&c, p, 8, 0, -1, true, true, &pl);
+    CHECK(pl.available == 0 && pl.snap_slot < 0 && pl.ladder_slot < 0 &&
+          c.n_entries == before,
+          "沒有可用槽：不做任何淘汰");
+    ember_kv_release(&c, r);
+    ember_kv_unpin(&c, sa); ember_kv_unpin(&c, sb);
+    ember_kv_free(&c);
+}
+
+static void test_plan_restore_covers_cold_anchor(void) {
+    ember_kv_cache c;
+    ember_kv_init(&c, 1, U, A, E);   // 只有一槽也安全
+    c.anchor_min = 3;
+    int32_t p[] = {100, 101, 102, 103, U, 200, 201, A};
+    ember_kv_snap_plan pl;
+    ember_kv_plan_snapshots(&c, p, 8, 4, -1, true, false, &pl);
+    CHECK(pl.promoted && pl.snap_cut == 8 && pl.ladder_slot < 0 &&
+          pl.snap_slot >= 0,
+          "還原已覆蓋冷錨點：單槽直接存完整 prompt（batch 模式亦可）");
+    ember_kv_release(&c, pl.snap_slot);
+    ember_kv_free(&c);
+}
+
+static void test_lookup_diag_single_pass_matches(void) {
+    ember_kv_cache c;
+    ember_kv_init(&c, 8, U, A, E);
+    c.anchor_min = 4;
+    c.anchor_protect_max = 0;   // 不保護也要回報可還原的錨點命中
+    int32_t p[64];
+    int n = build_conv(p);
+    int anchor = ember_kv_sys_anchor(&c, p, n);
+    int sa = ember_kv_reserve(&c);
+    ember_kv_commit_ex(&c, sa, p, anchor, true);
+    int sf = ember_kv_reserve(&c);
+    ember_kv_commit(&c, sf, p, n);
+    int32_t q[64];
+    memcpy(q, p, sizeof(int32_t) * (size_t)n);
+    q[15] = 777;
+    int s1 = -1, l1 = 0, s2 = -1, l2 = 0;
+    ember_kv_diag d;
+    ember_kv_lookup_diag(&c, q, n, &s1, &l1, &d);
+    ember_kv_lookup(&c, q, n, &s2, &l2);
+    CHECK(s1 == s2 && l1 == l2 && s1 == sa && l1 == anchor,
+          "合併掃描的 lookup 結果與原 lookup 一致");
+    CHECK(d.best_lcp == 15 && d.diverge_pos == 15,
+          "合併掃描同時給出 LCP 診斷");
+    CHECK(d.anchor_ram_hit && !d.anchor_protected,
+          "ANCHOR_PROTECT=0 時仍回報可還原錨點命中，保護狀態分開回報");
+    ember_kv_free(&c);
+}
+
+static void test_region_no_overflow(void) {
+    ember_kv_cache c;
+    ember_kv_init(&c, 2, U, A, E);
+    int32_t tro[8] = {T0, T1, 52, 53, 54, 55, 56, 57};
+    ember_kv_set_tool_open(&c, tro, 8);
+    int32_t p[] = {100, U, T0, T1};
+    CHECK(ember_kv_region_at(&c, p, 4, 3) == EMBER_KV_REGION_USER,
+          "pattern 比 pos 長時不越界、不誤判");
     ember_kv_free(&c);
 }
 
@@ -392,7 +533,13 @@ int main(void) {
     test_anchor_survives_eviction_pressure();
     test_anchor_cap_and_last_resort();
     test_anchor_protection_disabled();
-    test_snap_cut_ladder_promotes_cold_prompt();
+    test_plan_promotes_cold_prompt_with_two_slots();
+    test_plan_batch_mode_keeps_cold_anchor();
+    test_plan_capacity_one_keeps_cold_anchor();
+    test_plan_pinned_down_to_one_slot();
+    test_plan_restore_covers_cold_anchor();
+    test_lookup_diag_single_pass_matches();
+    test_region_no_overflow();
     printf("──────────────────────────────\n  %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

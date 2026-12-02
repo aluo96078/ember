@@ -196,6 +196,9 @@ add_test(NAME model_card COMMAND test_model_card)
 add_executable(test_kv_cache test/test_kv_cache.c)
 target_link_libraries(test_kv_cache ember_core m)
 add_test(NAME kv_cache COMMAND test_kv_cache)
+add_executable(test_validate_logits test/test_validate_logits.c)
+target_link_libraries(test_validate_logits ember_core m)
+add_test(NAME validate_logits COMMAND test_validate_logits)
 
 add_executable(test_qa test/test_qa.c)
 target_link_libraries(test_qa ember_core m)
@@ -354,7 +357,7 @@ set(EMBER_C_TESTS
   sse tool_parser tool_schema tool_grammar tool_grammar_match tool_memory
   continuation dsml_decode json
   chat_api prefill_policy api_adapters http background_gate chat_template
-  compaction gguf model_card kv_cache qa rocmfp_scale dspark_scheduler thinking_budget
+  compaction gguf model_card kv_cache validate_logits qa rocmfp_scale dspark_scheduler thinking_budget
   progress_cycle_detector sampler pre_tokenizer continuous_batch_scheduler
   continuous_batch_executor resident_batch_coordinator
   xdna_dspark_provider xdna_dspark_cpu_ops
@@ -378,7 +381,8 @@ set(EMBER_STRICT_TARGETS
   test_tool_grammar test_tool_grammar_match
   test_continuation test_dsml_decode test_json test_chat_api
   test_api_adapters test_http test_background_gate test_chat_template
-  test_compaction test_gguf test_model_card test_kv_cache test_qa)
+  test_compaction test_gguf test_model_card test_kv_cache test_validate_logits
+  test_qa)
 foreach(t IN LISTS EMBER_STRICT_TARGETS)
   ember_strict(${t})
 endforeach()

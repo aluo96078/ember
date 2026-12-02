@@ -1,6 +1,7 @@
 // DeepSeek4Backend implementation — AR-only decode, chunked prefill.
 
 #include "deepseek4_backend.h"
+#include "deepseek4_spec_window.h"
 #include "deepseek4_internal.h"
 // dspark_worker_note_target_eval: the AR loop feeds the speculative scheduler its
 // genuine single-token baseline (see the header for why that matters).
@@ -2390,8 +2391,27 @@ GenerateResult DeepSeek4Backend::restore_and_generate_impl(
     const bool eligible_without_gate = dspark_request_can_prepare(
         spec_enabled_, spec_drafter_ != nullptr, req.force_ar_decode,
         sampling_requires_ar, req.n_gen, capture_spec_budget);
-    const bool profitability_allowed = !eligible_without_gate ||
-        dspark_worker_scheduler().allow_spec_request();
+    // Checkpoint ladder: an early rung carries no (or too few) DSpark feature
+    // rows. If restoring it plus this suffix would leave the drafter a
+    // non-empty but truncated window, run target-only AR for this request.
+    bool spec_window_ok = true;
+    if (eligible_without_gate && spec_drafter_) {
+        const int feat_row = spec_drafter_->n_target_layers * w_.n_embd;
+        const int restored_rows = feat_row > 0
+            ? (int) (spec_feat_window_.size() / (size_t) feat_row) : 0;
+        if (ds4_restored_spec_window_partial(restored_rows, snap_pos,
+                                             prompt_len, w_.n_swa)) {
+            spec_window_ok = false;
+            std::fprintf(stderr,
+                         "[ds4-spec] restored feature window incomplete "
+                         "(rows=%d snap_pos=%d prompt=%d n_swa=%d) -> "
+                         "target-only AR\n",
+                         restored_rows, snap_pos, prompt_len, w_.n_swa);
+        }
+    }
+    const bool profitability_allowed = spec_window_ok &&
+        (!eligible_without_gate ||
+         dspark_worker_scheduler().allow_spec_request());
     const bool prepare_spec = eligible_without_gate && profitability_allowed;
     if (!prepare_spec) {
         // An exact snapshot hit does not call do_prefill(), so clear restored

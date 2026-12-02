@@ -3,6 +3,7 @@
 #include "../engine/dflash/common/model_backend.h"
 #include "../engine/dflash/common/prefill_attention_mode.h"
 #include "../engine/dflash/deepseek4/deepseek4_attention_shape.h"
+#include "../engine/dflash/deepseek4/deepseek4_spec_window.h"
 
 using dflash::common::PrefillAttentionMode;
 using dflash::common::select_prefill_step_mode;
@@ -13,6 +14,8 @@ using dflash::common::deepseek4_decode_flash_shmem_bytes;
 using dflash::common::deepseek4_view_bound;
 using dflash::common::GenerateResult;
 using dflash::common::ModelBackend;
+using dflash::common::ds4_restored_spec_window_rows;
+using dflash::common::ds4_restored_spec_window_partial;
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -23,8 +26,35 @@ static int g_fail = 0;
         else { ++g_fail; std::printf("  FAIL: %s\n", message); }           \
     } while (0)
 
+// Checkpoint ladder：長原始 prompt + 早期 rung + 短且不同的新 suffix。
+static void test_restored_spec_window() {
+    const int W = 128;
+    // 早期 rung（位置 643，捕捉窗在 prompt 末端才開始 → 0 列），接 16 token 新 suffix：
+    // drafter 只會拿到 16 列 → 殘缺 → 必須退回 AR。
+    CHECK(ds4_restored_spec_window_rows(0, 643, 659, W) == 16,
+          "早期 rung + 短 suffix 只剩 suffix 列數");
+    CHECK(ds4_restored_spec_window_partial(0, 643, 659, W),
+          "早期 rung + 短 suffix 判定為殘缺 window（退回 AR）");
+    // 同一 rung 接長於 n_swa 的 suffix：窗口完整重新捕捉 → 可以跑 DSpark。
+    CHECK(!ds4_restored_spec_window_partial(0, 643, 643 + W, W),
+          "suffix >= n_swa 時完整重建，不需退回");
+    // prompt 末端的一般快照（窗口完整）接短 suffix：保留舊列 + 新列 = 完整。
+    CHECK(!ds4_restored_spec_window_partial(W, 1285, 1301, W),
+          "完整窗口的快照接短 suffix 仍完整");
+    // 精確命中、0 列：既有的「無特徵（rewarm）」模式，不視為殘缺。
+    CHECK(!ds4_restored_spec_window_partial(0, 1285, 1285, W),
+          "0 列精確命中維持既有 no-window 模式");
+    // rung 落在最後 n_swa 內（只捕到一部分），精確命中：殘缺。
+    CHECK(ds4_restored_spec_window_partial(40, 1200, 1200, W),
+          "部分捕捉的 rung 精確命中也判定殘缺");
+    // 短 prompt（< n_swa）：需要的列數是 prompt 長度。
+    CHECK(!ds4_restored_spec_window_partial(50, 50, 60, W),
+          "短 prompt 完整窗口不誤判");
+}
+
 int main() {
     std::printf("ember prefill policy tests\n");
+    test_restored_spec_window();
     CHECK(select_prefill_step_mode(PrefillAttentionMode::Sparse, false,
                                    false, 0, 0) ==
               PrefillAttentionMode::Sparse,

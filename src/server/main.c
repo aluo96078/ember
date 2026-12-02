@@ -2519,11 +2519,11 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     int restore_slot = -1, restore_len = 0;
     bool restore_pinned = false;
     pthread_mutex_lock(&srv->state_lock);
-    ember_kv_lookup(&srv->kv, ids, n_prompt, &restore_slot, &restore_len);
-    // LCP 診斷：與所有 RAM slot 比對最長共同前綴與首次分歧位置（只記長度、
-    // 位置與結構區域，不印出任何原文）。
+    // 單次掃描同時完成前綴 lookup 與 LCP 診斷（與所有 RAM slot 的最長共同
+    // 前綴、首次分歧位置與結構區域；只記長度與位置，不印原文）。
     ember_kv_diag kdiag;
-    ember_kv_diagnose(&srv->kv, ids, n_prompt, &kdiag);
+    ember_kv_lookup_diag(&srv->kv, ids, n_prompt, &restore_slot, &restore_len,
+                         &kdiag);
     const int ram_hit_len = restore_len;
     if (restore_slot >= 0) {
         restore_pinned = ember_kv_pin(&srv->kv, restore_slot);
@@ -2532,16 +2532,6 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
             restore_len = 0;
         }
     }
-    int snap_is_anchor = 0;
-    int snap_cut = ember_kv_snap_cut_ladder(&srv->kv, ids, n_prompt,
-                                            g_kv_ladder, &snap_is_anchor);
-    // A cold-prompt anchor (shared system-prefix, no completed turn yet) is
-    // expensive to rebuild, so tag it COLD for eviction protection; a completed
-    // turn boundary is a routine waypoint.
-    const int snap_reason =
-        snap_is_anchor ? EMBER_KV_SAVE_COLD : EMBER_KV_SAVE_NORMAL;
-    const bool snap_is_sys_anchor =
-        snap_cut > 0 && snap_cut == kdiag.sys_anchor;
     pthread_mutex_unlock(&srv->state_lock);
     // Compare the resident hit with the cross-restart disk cache. A shorter
     // resident ancestor must not mask a newer post-tool snapshot on disk: at
@@ -2551,7 +2541,8 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     // fallback.
     double disk_probe_ms = 0.0, disk_load_ms = -1.0;
     int disk_prefix_len = 0;
-    bool disk_loaded = false;
+    bool disk_read_ok = false;     // 磁碟快照成功讀入後端 slot
+    const char *restore_src = restore_slot >= 0 ? "ram" : "none";
     if (ember_backend_disk_enabled(be)) {
         const double disk_probe_t0 = monotonic_now();
         int dl = ember_backend_disk_prefix(be, ids, n_prompt);
@@ -2568,7 +2559,7 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
                       ember_backend_disk_lookup(be, ids, dl, disk_slot);
         if (disk_slot >= 0)
             disk_load_ms = (monotonic_now() - disk_load_t0) * 1000.0;
-        disk_loaded = loaded;
+        disk_read_ok = loaded;
         pthread_mutex_lock(&srv->state_lock);
         if (loaded &&
             ember_kv_commit(&srv->kv, disk_slot, ids, dl) &&
@@ -2578,43 +2569,44 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
             restore_slot = disk_slot;
             restore_len = dl;
             restore_pinned = true;
+            restore_src = "disk";   // 只有 metadata commit 與 pin 都成功才算採用
         } else if (disk_slot >= 0) {
             ember_kv_release(&srv->kv, disk_slot);
         }
         pthread_mutex_unlock(&srv->state_lock);
     }
-    int snap_slot = -1;
-    if (snap_cut > restore_len && snap_cut > 0 && snap_cut <= n_prompt) {
-        pthread_mutex_lock(&srv->state_lock);
-        snap_slot = kv_reserve_logged(&srv->kv, "prompt_snapshot");
-        pthread_mutex_unlock(&srv->state_lock);
+    // 快照槽規劃（主快照＋Checkpoint 階梯 rung）在同一個 state_lock 臨界區
+    // 內一次決定並 reserve：只有在實際生成路徑支援 rung（非 resident
+    // batching）且確定拿得到兩槽時，冷提示詞才升級為完整 prompt 快照並由 rung
+    // 保存 System+Tools 錨點；否則保留原本的單槽 COLD 錨點，不會為了拿不到的
+    // rung 先淘汰有效 entry。DeepSeek-V4 的 raw_kv 環形緩衝／壓縮器滾動狀態／
+    // hc_state 不能從較長快照截斷回去，所以 rung 必須在 prefill 經過時當場保存。
+    ember_kv_snap_plan plan;
+    pthread_mutex_lock(&srv->state_lock);
+    ember_kv_plan_snapshots(&srv->kv, ids, n_prompt, restore_len, restore_slot,
+                            g_kv_ladder, ember_backend_supports_ladder(be),
+                            &plan);
+    pthread_mutex_unlock(&srv->state_lock);
+    static const char *const plan_purpose[2] = {"prompt_snapshot",
+                                                "ladder_anchor"};
+    for (int k = 0; k < 2; k++) {
+        if (plan.evict[k].reason == EMBER_KV_EVICT_NONE) continue;
+        fprintf(stderr,
+                "[ember] kv evict: purpose=%s slot=%d len=%d reason=%s%s\n",
+                plan_purpose[k], plan.evict[k].slot, plan.evict[k].len,
+                ember_kv_evict_reason_name(plan.evict[k].reason),
+                plan.evict[k].anchor ? " anchor=1" : "");
     }
-    // Never snapshot into the slot we're restoring from (would alias the source).
-    if (snap_slot == restore_slot) {
-        pthread_mutex_lock(&srv->state_lock);
-        ember_kv_release(&srv->kv, snap_slot);
-        pthread_mutex_unlock(&srv->state_lock);
-        snap_slot = -1;
-    }
-    // Checkpoint ladder：還原長度尚未覆蓋 System+Tools 錨點時（新對話、
-    // compaction 後、歷史中段被改寫），在 prefill 途中於錨點額外保存一份完整
-    // 快照。DeepSeek-V4 的 raw_kv 環形緩衝／壓縮器滾動狀態／hc_state 不能從較長
-    // 快照截斷回去，所以錨點必須在 prefill 經過該位置時當場保存。
-    int ladder_slot = -1, ladder_cut = -1;
-    if (g_kv_ladder) {
-        pthread_mutex_lock(&srv->state_lock);
-        ladder_cut = ember_kv_ladder_cut(&srv->kv, ids, n_prompt, restore_len,
-                                         snap_slot >= 0 ? snap_cut : -1);
-        if (ladder_cut > 0) {
-            ladder_slot = kv_reserve_logged(&srv->kv, "ladder_anchor");
-            if (ladder_slot >= 0 &&
-                (ladder_slot == restore_slot || ladder_slot == snap_slot)) {
-                ember_kv_release(&srv->kv, ladder_slot);
-                ladder_slot = -1;
-            }
-        }
-        pthread_mutex_unlock(&srv->state_lock);
-    }
+    const int snap_slot = plan.snap_slot;
+    const int snap_cut = plan.snap_cut;
+    // A cold-prompt anchor (shared system-prefix, no completed turn yet) is
+    // expensive to rebuild, so tag it COLD for eviction protection; a completed
+    // turn boundary is a routine waypoint.
+    const int snap_reason =
+        plan.snap_cold ? EMBER_KV_SAVE_COLD : EMBER_KV_SAVE_NORMAL;
+    const bool snap_is_sys_anchor = plan.snap_is_sys_anchor;
+    int ladder_slot = plan.ladder_slot;
+    const int ladder_cut = plan.ladder_cut;
     greq.restore_slot = restore_slot;
     greq.snap_slot = snap_slot;
     greq.snap_pos = snap_slot >= 0 ? snap_cut : -1;
@@ -2634,19 +2626,27 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
             restore_slot, snap_slot >= 0 ? snap_cut : -1);
     // 診斷明細：ram_hit = RAM 前綴命中長度；lcp/diverge_pos = 與所有 RAM slot
     // 的最長共同前綴與首次分歧位置（-1 = 該 slot 完全是前綴）；region = 分歧點
-    // 所在結構區；disk_prefix/disk_load_ms = 磁碟快取最長前綴與載入耗時
-    // （-1 = 未載入）；anchor/ladder = System+Tools 錨點位置與本次階梯保存點。
+    // 所在結構區；disk_read = 磁碟快照是否成功讀入；restore_src = 實際採用的
+    // 還原來源（ram/disk/none）；anchor_hit = 是否有可還原的 System+Tools 錨點
+    // （RAM 錨點 entry 或還原長度恰為錨點）；anchor_protected = 該 RAM 錨點是否
+    // 受淘汰保護；ladder/ladder_note = 本次 rung 位置與未排定原因。
+    const bool anchor_hit = kdiag.anchor_ram_hit ||
+        (kdiag.sys_anchor > 0 && restore_len == kdiag.sys_anchor);
     fprintf(stderr,
             "[ember] kv diag: ram_slots=%d ram_hit=%d lcp=%d lcp_slot=%d "
             "lcp_entry_len=%d diverge_pos=%d region=%s disk_prefix=%d "
-            "disk_probe_ms=%.1f disk_load_ms=%.1f disk_loaded=%d "
-            "anchor=%d anchor_cached=%d ladder=%d ladder_slot=%d\n",
+            "disk_probe_ms=%.1f disk_load_ms=%.1f disk_read=%d "
+            "restore_src=%s anchor=%d anchor_hit=%d anchor_protected=%d "
+            "slots_avail=%d promoted=%d ladder=%d ladder_slot=%d "
+            "ladder_note=%s\n",
             kdiag.n_entries, ram_hit_len, kdiag.best_lcp, kdiag.best_lcp_slot,
             kdiag.best_lcp_len, kdiag.diverge_pos,
             ember_kv_region_name(kdiag.diverge_region), disk_prefix_len,
-            disk_probe_ms, disk_load_ms, disk_loaded ? 1 : 0,
-            kdiag.sys_anchor, kdiag.anchor_cached ? 1 : 0,
-            ladder_slot >= 0 ? ladder_cut : -1, ladder_slot);
+            disk_probe_ms, disk_load_ms, disk_read_ok ? 1 : 0, restore_src,
+            kdiag.sys_anchor, anchor_hit ? 1 : 0,
+            kdiag.anchor_protected ? 1 : 0, plan.available,
+            plan.promoted ? 1 : 0, ladder_slot >= 0 ? ladder_cut : -1,
+            ladder_slot, plan.ladder_note[0] ? plan.ladder_note : "-");
 
     int max_stop_len = 0;
     for (int si = 0; si < req->n_stop; si++) {
@@ -4188,7 +4188,8 @@ static int run_backend_validation(ember_backend *be, const char *path,
         "\"spec_accept_rate\":%.6f},"
         "\"ladder\":{\"checked\":%s,\"exact\":%s,\"pos\":%d,\"tokens\":%d,"
         "\"logits_exact\":%s,\"split_logit_maxdiff\":%.6g,"
-        "\"cold_logit_maxdiff\":%.6g},"
+        "\"cold_logit_maxdiff\":%.6g,\"cold_logits_exact\":%s,"
+        "\"spec_short_suffix\":{\"checked\":%s,\"spec_ran\":%s,\"ok\":%s}},"
         "\"mismatch\":{\"index\":%d,\"expected\":%d,\"actual\":%d},"
         "\"detail\":",
         report.ok ? "true" : "false", n_prompt, n_gen,
@@ -4208,6 +4209,10 @@ static int run_backend_validation(ember_backend *be, const char *path,
         report.ladder_pos, report.ladder_tokens,
         report.ladder_logits_exact ? "true" : "false",
         report.ladder_logit_maxdiff, report.ladder_cold_logit_maxdiff,
+        report.ladder_cold_logits_exact ? "true" : "false",
+        report.ladder_spec_checked ? "true" : "false",
+        report.ladder_spec_ran ? "true" : "false",
+        report.ladder_spec_ok ? "true" : "false",
         report.mismatch_index, report.expected_token, report.actual_token);
     ember_json_escape(&out, report.detail);
     ember_buf_puts(&out, "}\n");

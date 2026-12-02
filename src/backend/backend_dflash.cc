@@ -8,6 +8,7 @@
 // only the C ABI. It compiles against the lucebox headers and links the static
 // lib; it must be built in the ROCm/HIP container (the C server does not).
 #include "ember_backend.h"
+#include "validate_logits.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1261,23 +1262,6 @@ static bool validation_snapshot_logits(const ModelBackend &be, int slot,
     return !out.empty();
 }
 
-static double validation_logits_maxdiff(const std::vector<float> &a,
-                                        const std::vector<float> &b,
-                                        bool *argmax_equal) {
-    if (argmax_equal) *argmax_equal = false;
-    if (a.empty() || a.size() != b.size()) return -1.0;
-    double md = 0.0;
-    size_t am = 0, bm = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const double d = std::fabs((double)a[i] - (double)b[i]);
-        if (d > md || d != d) md = d;
-        if (a[i] > a[am]) am = i;
-        if (b[i] > b[bm]) bm = i;
-    }
-    if (argmax_equal) *argmax_equal = am == bm;
-    return md;
-}
-
 static bool backend_validate_impl(
         ember_backend *b, const int32_t *prompt, int n_prompt, int n_gen,
         ember_validation_report *report) {
@@ -1295,7 +1279,14 @@ static bool backend_validate_impl(
     ar.sampler.temp = 0.0f;
     ar.do_sample = false;
     ar.force_ar_decode = true;
-    ar.force_exact_prefill = true;
+    // EMBER_VALIDATE_CONFIGURED_PREFILL=1 runs the differential on the
+    // server's configured prefill mode (e.g. sparse) instead of exact q=1.
+    const bool configured_prefill =
+        validation_env_enabled("EMBER_VALIDATE_CONFIGURED_PREFILL");
+    ar.force_exact_prefill = !configured_prefill;
+    if (configured_prefill)
+        std::fprintf(stderr,
+                     "[ember-validate] using configured prefill mode\n");
     ar.snap_slot = 0;
     ar.snap_pos = n_prompt;
 
@@ -1362,11 +1353,17 @@ static bool backend_validate_impl(
     // ── Checkpoint ladder ───────────────────────────────────────────────
     // Cold exact prefill that also parks a mid-prompt rung (deliberately at
     // an odd position so it straddles compressor windows), then restores
-    // that rung and replays the suffix. Tokens must match the AR baseline;
-    // final prompt logits of the replay are compared bitwise against the
-    // same-split cold run (and, informationally, against the unsplit
-    // baseline in slot 0).
+    // that rung and replays the suffix. Tokens must match the AR baseline and
+    // the replay's final prompt logits must be bitwise identical to the
+    // same-split cold run (read OK, same size, finite, maxdiff == 0). The
+    // unsplit baseline in slot 0 is compared as well and reported.
+    // A second leg restores the same early rung with a short DIFFERENT
+    // suffix on the speculative path: the rung carries no DSpark feature
+    // rows, so the backend must fall back to target-only AR (never hand the
+    // drafter a truncated window) and still match a cold AR baseline.
     report->ladder_exact = true;
+    report->ladder_logits_exact = true;
+    report->ladder_spec_ok = true;
     report->ladder_logit_maxdiff = -1.0;
     report->ladder_cold_logit_maxdiff = -1.0;
     if (n_prompt >= 3 && !validation_env_enabled("EMBER_VALIDATE_SKIP_LADDER")) {
@@ -1399,29 +1396,76 @@ static bool backend_validate_impl(
             trace_validation_tokens("ladder_replay", rep_res.tokens);
         }
         report->ladder_tokens = (int)rep_res.tokens.size();
+        // Replay must equal the same-split cold run. Against the unsplit
+        // baseline it must also match in exact mode; with an approximate
+        // configured prefill a different chunk split may legitimately move
+        // numerics, so that comparison is reported (cold_logits_exact) only.
         report->ladder_exact =
             rung_ok && rep_res.ok() && rep_res.snapshot_saved &&
-            validation_tokens_equal(baseline.tokens, lad_res.tokens, report) &&
-            validation_tokens_equal(baseline.tokens, rep_res.tokens, report);
+            validation_tokens_equal(lad_res.tokens, rep_res.tokens, report) &&
+            (configured_prefill ||
+             validation_tokens_equal(baseline.tokens, lad_res.tokens, report));
         std::vector<float> lg_base, lg_full, lg_rep;
-        bool am_split = false, am_cold = false;
-        if (rung_ok && rep_res.ok() &&
+        const bool read_ok = rung_ok && rep_res.ok() &&
             validation_snapshot_logits(*b->be, 0, lg_base) &&
             validation_snapshot_logits(*b->be, kFull, lg_full) &&
-            validation_snapshot_logits(*b->be, kReplay, lg_rep)) {
-            report->ladder_logit_maxdiff =
-                validation_logits_maxdiff(lg_full, lg_rep, &am_split);
-            report->ladder_cold_logit_maxdiff =
-                validation_logits_maxdiff(lg_base, lg_rep, &am_cold);
+            validation_snapshot_logits(*b->be, kReplay, lg_rep);
+        if (read_ok && validation_env_enabled("EMBER_VALIDATE_LADDER_PERTURB")) {
+            // Negative self-test: nudge one non-argmax logit so the argmax and
+            // the generated tokens stay identical; the gate must still fail.
+            size_t am = 0;
+            for (size_t i = 1; i < lg_rep.size(); ++i)
+                if (lg_rep[i] > lg_rep[am]) am = i;
+            const size_t victim = am == 0 ? 1 : 0;
+            if (victim < lg_rep.size()) lg_rep[victim] += 1e-3f;
+            std::fprintf(stderr,
+                         "[ember-validate] ladder: PERTURB self-test active "
+                         "(index=%zu)\n", victim);
         }
-        report->ladder_logits_exact = report->ladder_logit_maxdiff == 0.0;
+        const ember_logits_cmp split = ember_compare_logits(
+            lg_full.data(), lg_full.size(), lg_rep.data(), lg_rep.size());
+        const ember_logits_cmp cold = ember_compare_logits(
+            lg_base.data(), lg_base.size(), lg_rep.data(), lg_rep.size());
+        report->ladder_logit_maxdiff = split.maxdiff;
+        report->ladder_cold_logit_maxdiff = cold.maxdiff;
+        report->ladder_logits_exact = read_ok && split.exact;
+        report->ladder_cold_logits_exact = read_ok && cold.exact;
+
+        // Spec leg: early rung + short, different suffix.
+        if (rung_ok && b->be->snapshot_used(kRung)) {
+            std::vector<int32_t> p2(prompt, prompt + lp);
+            const int tail = std::min(16, n_prompt - lp);
+            for (int i = 0; i < tail; ++i)
+                p2.push_back(prompt[n_prompt - 1 - i]);   // reversed tail
+            GenerateRequest ar2 = ar;
+            ar2.prompt = p2;
+            ar2.snap_slot = -1;
+            ar2.snap_pos = -1;
+            GenerateResult base2 = b->be->generate(ar2, io);
+            GenerateRequest sp2 = ar2;
+            sp2.force_ar_decode = false;
+            GenerateResult res2 = b->be->restore_and_generate(kRung, sp2, io);
+            trace_validation_tokens("ladder_spec_short", res2.tokens);
+            ember_validation_report scratch = *report;
+            report->ladder_spec_checked = true;
+            report->ladder_spec_ran = res2.spec_decode_ran;
+            report->ladder_spec_ok =
+                base2.ok() && res2.ok() && !res2.spec_decode_ran &&
+                validation_tokens_equal(base2.tokens, res2.tokens, &scratch);
+        }
         std::fprintf(stderr,
                      "[ember-validate] ladder: pos=%d rung_saved=%d "
-                     "tokens_exact=%d split_logit_maxdiff=%.6g "
-                     "(argmax_eq=%d) cold_logit_maxdiff=%.6g (argmax_eq=%d)\n",
+                     "tokens_exact=%d logits_read=%d split_logit_maxdiff=%.6g "
+                     "(finite=%d argmax_eq=%d exact=%d) "
+                     "cold_logit_maxdiff=%.6g (argmax_eq=%d exact=%d) "
+                     "spec_short_suffix: checked=%d spec_ran=%d ok=%d\n",
                      lp, rung_ok ? 1 : 0, report->ladder_exact ? 1 : 0,
-                     report->ladder_logit_maxdiff, am_split ? 1 : 0,
-                     report->ladder_cold_logit_maxdiff, am_cold ? 1 : 0);
+                     read_ok ? 1 : 0, split.maxdiff, split.finite ? 1 : 0,
+                     split.argmax_eq ? 1 : 0, split.exact ? 1 : 0,
+                     cold.maxdiff, cold.argmax_eq ? 1 : 0, cold.exact ? 1 : 0,
+                     report->ladder_spec_checked ? 1 : 0,
+                     report->ladder_spec_ran ? 1 : 0,
+                     report->ladder_spec_ok ? 1 : 0);
         b->be->snapshot_free(kRung);
         b->be->snapshot_free(kFull);
         b->be->snapshot_free(kReplay);
@@ -1499,7 +1543,9 @@ static bool backend_validate_impl(
                  speculative.ok() &&
                  report->spec_exact &&
                  (!report->disk_checked || report->disk_exact) &&
-                 (!report->ladder_checked || report->ladder_exact) &&
+                 (!report->ladder_checked ||
+                  (report->ladder_exact && report->ladder_logits_exact &&
+                   report->ladder_spec_ok)) &&
                  (!report->batch_checked || report->batch_exact) &&
                  required_batch_spec_ran;
     if (!restored_speculative.ok() || !speculative.ok()) {
@@ -1515,6 +1561,19 @@ static bool backend_validate_impl(
                       "resident XDNA speculation required but ran for "
                       "%d/%d rows",
                       report->batch_spec_rows, report->batch_rows);
+    } else if (report->ladder_checked && !report->ladder_logits_exact &&
+               report->ladder_exact) {
+        std::snprintf(report->detail, sizeof(report->detail),
+                      "ladder replay logits not bitwise exact "
+                      "(split maxdiff=%.6g; -1 = logits unreadable)",
+                      report->ladder_logit_maxdiff);
+    } else if (report->ladder_checked && !report->ladder_spec_ok &&
+               report->ladder_exact) {
+        std::snprintf(report->detail, sizeof(report->detail),
+                      "ladder rung + short suffix: %s",
+                      report->ladder_spec_ran
+                          ? "DSpark ran on a truncated feature window"
+                          : "tokens differ from cold AR baseline");
     } else if (!report->spec_exact || !report->disk_exact ||
                !report->ladder_exact || !report->batch_exact) {
         std::snprintf(report->detail, sizeof(report->detail),
@@ -1815,6 +1874,11 @@ extern "C" int32_t ember_backend_eos_id(const ember_backend *b) {
     return b ? b->tok.eos_id() : -1;
 }
 
+extern "C" bool ember_backend_supports_ladder(const ember_backend *b) {
+    // Resident continuous batching admits sessions through the coordinator,
+    // whose prefill path does not take ladder rungs.
+    return b && b->be && b->batch_sessions <= 1;
+}
 extern "C" bool ember_backend_disk_enabled(const ember_backend *b) {
     return b && b->disk != nullptr;
 }

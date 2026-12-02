@@ -297,6 +297,8 @@ int32_t     ember_backend_eos_id(const ember_backend *b) { (void)b; return STUB_
 
 // Disk KV cache — no-op in the stub (no real KV to persist).
 bool ember_backend_disk_enabled(const ember_backend *b) { (void)b; return false; }
+// The stub never persists snapshots, so it cannot honour a ladder rung.
+bool ember_backend_supports_ladder(const ember_backend *b) { (void)b; return false; }
 int  ember_backend_disk_prefix(ember_backend *b, const int32_t *p, int n) { (void)b;(void)p;(void)n; return 0; }
 bool ember_backend_disk_lookup(ember_backend *b, const int32_t *p, int len, int slot) { (void)b;(void)p;(void)len;(void)slot; return false; }
 bool ember_backend_disk_save(ember_backend *b, int slot, const int32_t *p, int cut, int reason) { (void)b;(void)slot;(void)p;(void)cut;(void)reason; return false; }
