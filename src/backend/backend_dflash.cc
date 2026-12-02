@@ -1437,12 +1437,21 @@ static bool backend_validate_impl(
             const int tail = std::min(16, n_prompt - lp);
             for (int i = 0; i < tail; ++i)
                 p2.push_back(prompt[n_prompt - 1 - i]);   // reversed tail
+            // Cold AR reference for p2 with the SAME chunk split at lp (a
+            // scratch rung), so an approximate configured prefill compares
+            // like with like; in exact mode the split is numerically inert.
+            constexpr int kScratch = 59;
             GenerateRequest ar2 = ar;
             ar2.prompt = p2;
             ar2.snap_slot = -1;
             ar2.snap_pos = -1;
+            ar2.ladder_slot = kScratch;
+            ar2.ladder_pos = lp;
             GenerateResult base2 = b->be->generate(ar2, io);
+            b->be->snapshot_free(kScratch);
             GenerateRequest sp2 = ar2;
+            sp2.ladder_slot = -1;
+            sp2.ladder_pos = -1;
             sp2.force_ar_decode = false;
             GenerateResult res2 = b->be->restore_and_generate(kRung, sp2, io);
             trace_validation_tokens("ladder_spec_short", res2.tokens);
