@@ -76,6 +76,11 @@ static void collect_field(const char *sse, const char *field, ember_buf *dst) {
                 if (c == 'n') ember_buf_putc(dst, '\n');
                 else if (c == 't') ember_buf_putc(dst, '\t');
                 else if (c == 'r') ember_buf_putc(dst, '\r');
+                else if (c == 'f') ember_buf_putc(dst, '\f');
+                else if (c == 'u' && strncmp(p + 2, "000c", 4) == 0) {
+                    ember_buf_putc(dst, '\f');
+                    p += 4;
+                }
                 else ember_buf_putc(dst, c);  // \" \\ etc.
                 p += 2;
             } else {
@@ -210,6 +215,20 @@ static void test_matching_tool_closer_required(void);
 static void test_native_tool_id_is_registered(void);
 static void test_stop_precedes_tool(void);
 static void test_more_than_sixteen_tool_ids(void);
+static void test_split_tool_separator_ws_held_with_prose(void);
+static void test_split_tool_separator_ws_held_tool_only(void);
+static void test_literal_lt_prose_preserves_preceding_ws(void);
+static void test_non_tool_trailing_ws_emitted_on_final(void);
+static void test_split_tool_separator_parallel_calls(void);
+static void test_split_tool_separator_with_multibyte_stop(void);
+static void test_stop_holdback_preserves_utf8_char_boundary(void);
+static void test_tool_separator_keeps_formfeed_like_buffered_path(void);
+static void test_stop_spanning_tool_opener_held_until_resolved(void);
+static void test_stop_spanning_tool_separator_ws_suppresses_tool(void);
+static void test_stop_inside_split_tool_opener_chunk_invariant(void);
+static void test_stop_after_literal_lt_chunk_invariant(void);
+static void test_stop_inside_tool_markup_with_has_tools_false_never_leaks(void);
+static void test_multiple_stops_earlier_prefix_defers_later_complete(void);
 static void test_usage_reports_prefill_policy(void);
 static void test_holdback_ignores_has_tools(void);
 static void test_tool_loop_terminal_report(void);
@@ -317,6 +336,20 @@ int main(void) {
     test_native_tool_id_is_registered();
     test_stop_precedes_tool();
     test_more_than_sixteen_tool_ids();
+    test_split_tool_separator_ws_held_with_prose();
+    test_split_tool_separator_ws_held_tool_only();
+    test_literal_lt_prose_preserves_preceding_ws();
+    test_non_tool_trailing_ws_emitted_on_final();
+    test_split_tool_separator_parallel_calls();
+    test_split_tool_separator_with_multibyte_stop();
+    test_stop_holdback_preserves_utf8_char_boundary();
+    test_tool_separator_keeps_formfeed_like_buffered_path();
+    test_stop_spanning_tool_opener_held_until_resolved();
+    test_stop_spanning_tool_separator_ws_suppresses_tool();
+    test_stop_inside_split_tool_opener_chunk_invariant();
+    test_stop_after_literal_lt_chunk_invariant();
+    test_stop_inside_tool_markup_with_has_tools_false_never_leaks();
+    test_multiple_stops_earlier_prefix_defers_later_complete();
     test_usage_reports_prefill_policy();
     test_holdback_ignores_has_tools();
     test_tool_loop_terminal_report();
@@ -607,4 +640,380 @@ static void test_more_than_sixteen_tool_ids(void) {
     ember_sse_free(&st);
     ember_buf_free(&raw);
     ember_buf_free(&out);
+}
+
+typedef struct {
+    ember_buf content;
+    ember_buf reasoning;
+    ember_buf sse;
+    bool had_tools;
+    size_t n_ids;
+    bool sent_content;
+    bool sent_visible_content;
+} sse_collect_res;
+
+static void stream_chunks_and_collect(const char *const *chunks, size_t n_chunks,
+                                      bool has_tools, bool started_in_thinking,
+                                      bool expect_tools, char **stops, int n_stops,
+                                      int max_stop_len, sse_collect_res *res) {
+    memset(res, 0, sizeof(*res));
+    ember_sse_stream st;
+    ember_buf raw = {0};
+    ember_sse_init(&st, "cc", "m", 1700000000, has_tools, started_in_thinking, false);
+    st.stops = stops;
+    st.n_stops = n_stops;
+    st.max_stop_len = max_stop_len;
+    for (size_t i = 0; i < n_chunks; ++i) {
+        ember_buf_puts(&raw, chunks[i]);
+        ember_sse_update(&st, raw.ptr, raw.len, false, &res->sse);
+    }
+    ember_sse_update(&st, raw.ptr, raw.len, true, &res->sse);
+    res->had_tools = expect_tools ? ember_sse_emit_tools(&st, raw.ptr, raw.len, &res->sse) : false;
+    res->n_ids = st.n_tool_ids;
+    res->sent_content = st.sent_content;
+    res->sent_visible_content = st.sent_visible_content;
+    collect_field(res->sse.ptr ? res->sse.ptr : "", "content", &res->content);
+    collect_field(res->sse.ptr ? res->sse.ptr : "", "reasoning_content", &res->reasoning);
+    ember_buf_free(&raw);
+    ember_sse_free(&st);
+}
+
+static void sse_collect_free(sse_collect_res *res) {
+    ember_buf_free(&res->content);
+    ember_buf_free(&res->reasoning);
+    ember_buf_free(&res->sse);
+}
+
+static void test_split_tool_separator_ws_held_with_prose(void) {
+    const char *chunks[] = {
+        "plan</think>",
+        "Let me check.",
+        "\n\n",
+        "<",
+        PIPE "DSML" PIPE "tool_calls>\n",
+        "<",
+        PIPE "DSML" PIPE "invoke name=\"read_file\">",
+        "<" PIPE "DSML" PIPE "parameter name=\"path\" string=\"true\">/a</" PIPE "DSML" PIPE "parameter>",
+        "</" PIPE "DSML" PIPE "invoke></" PIPE "DSML" PIPE "tool_calls>"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, true, true, NULL, 0, 0, &r);
+    CHECK(r.had_tools && r.n_ids == 1, "split DSML tool call emitted with prose");
+    CHECK(strcmp(r.reasoning.ptr ? r.reasoning.ptr : "", "plan") == 0,
+          "reasoning extracted cleanly before </think>");
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "Let me check.") == 0,
+          "separator \\n\\n before split < did not leak into content");
+    CHECK(r.sent_content && r.sent_visible_content,
+          "prose before split tool sets content flags");
+    sse_collect_free(&r);
+}
+
+static void test_split_tool_separator_ws_held_tool_only(void) {
+    const char *chunks[] = {
+        "short plan</think>",
+        "\n\n",
+        "<",
+        PIPE "DSML" PIPE "tool_calls>\n",
+        "<" PIPE "DSML" PIPE "invoke name=\"lookup\">",
+        "</" PIPE "DSML" PIPE "invoke></" PIPE "DSML" PIPE "tool_calls>"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, true, true, NULL, 0, 0, &r);
+    CHECK(r.had_tools && r.n_ids == 1, "tool-only split DSML call emitted");
+    CHECK(strcmp(r.reasoning.ptr ? r.reasoning.ptr : "", "short plan") == 0,
+          "tool-only reasoning extracted cleanly");
+    CHECK((r.content.ptr ? r.content.len : 0) == 0,
+          "tool-only turn leaks 0 bytes of separator whitespace");
+    CHECK(!r.sent_content && !r.sent_visible_content,
+          "tool-only turn leaves sent_content and sent_visible_content false");
+    CHECK(strstr(r.sse.ptr ? r.sse.ptr : "", "\"content\":") == NULL,
+          "tool-only turn emits no content delta chunk at all");
+    sse_collect_free(&r);
+}
+
+static void test_literal_lt_prose_preserves_preceding_ws(void) {
+    const char *chunks[] = {
+        "if a",
+        " ",
+        "<",
+        " b then continue processing a very long explanation that pushes the earlier less-than sign well past eighty bytes in the stream",
+        "\n\n",
+        "<",
+        "tag>done"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, false, false, NULL, 0, 0, &r);
+    const char *want =
+        "if a < b then continue processing a very long explanation that pushes the earlier less-than sign well past eighty bytes in the stream\n\n<tag>done";
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", want) == 0,
+          "literal < in prose retains preceding whitespace across window and final");
+    sse_collect_free(&r);
+}
+
+static void test_non_tool_trailing_ws_emitted_on_final(void) {
+    // Explicitly verify non-final holds "\n\n" back, then final releases it.
+    ember_sse_stream st;
+    ember_buf raw = {0}, sse = {0}, mid = {0}, fin = {0};
+    ember_sse_init(&st, "cc", "m", 1700000000, true, false, false);
+    ember_buf_puts(&raw, "answer line");
+    ember_sse_update(&st, raw.ptr, raw.len, false, &sse);
+    ember_buf_puts(&raw, "\n\n");
+    ember_sse_update(&st, raw.ptr, raw.len, false, &sse);
+    collect_field(sse.ptr ? sse.ptr : "", "content", &mid);
+    CHECK(strcmp(mid.ptr ? mid.ptr : "", "answer line") == 0,
+          "non-final holds trailing \\n\\n before stream ends");
+    ember_sse_update(&st, raw.ptr, raw.len, true, &sse);
+    collect_field(sse.ptr ? sse.ptr : "", "content", &fin);
+    CHECK(strcmp(fin.ptr ? fin.ptr : "", "answer line\n\n") == 0,
+          "legitimate trailing whitespace is emitted on final when no tool follows");
+    ember_buf_free(&mid);
+    ember_buf_free(&fin);
+    ember_buf_free(&raw);
+    ember_buf_free(&sse);
+    ember_sse_free(&st);
+}
+
+static void test_split_tool_separator_parallel_calls(void) {
+    const char *chunks[] = {
+        "x < y",
+        "\n\n",
+        "<",
+        PIPE "DSML" PIPE "tool_calls>\n",
+        "<" PIPE "DSML" PIPE "invoke name=\"tool_a\"></" PIPE "DSML" PIPE "invoke>\n",
+        "<" PIPE "DSML" PIPE "invoke name=\"tool_b\"></" PIPE "DSML" PIPE "invoke>",
+        "</" PIPE "DSML" PIPE "tool_calls>"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, false, true, NULL, 0, 0, &r);
+    CHECK(r.had_tools && r.n_ids == 2, "parallel split DSML calls emitted");
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "x < y") == 0,
+          "prose with literal < kept intact while separator before parallel calls trimmed");
+    sse_collect_free(&r);
+}
+
+static void test_split_tool_separator_with_multibyte_stop(void) {
+    // Regression for P1: multi-byte stop sequence must not swallow the last
+    // bytes of prose when a split tool opener completes on a non-final update.
+    char *stops[] = {(char *)"END"};
+    const char *chunks[] = {
+        "hello",
+        "\n\n",
+        "<",
+        "tool_calls><invoke name=\"ping\"></invoke></tool_calls>"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, false, true, stops, 1, 3, &r);
+    CHECK(r.had_tools && r.n_ids == 1, "tool emitted with multi-byte stop configured");
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "hello") == 0,
+          "stop holdback does not drop prose tail when tool marker arrives");
+    sse_collect_free(&r);
+}
+
+static void test_stop_holdback_preserves_utf8_char_boundary(void) {
+    // Regression for P1: stop holdback on a non-final multi-byte UTF-8 char
+    // must align to a UTF-8 boundary rather than emitting U+FFFD replacement bytes.
+    char *stops[] = {(char *)"XY"};
+    const char *chunks[] = {
+        "\xe4\xb8\xad"  // "中" (3-byte UTF-8)
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, false, false, stops, 1, 2, &r);
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "\xe4\xb8\xad") == 0,
+          "multi-byte UTF-8 char is preserved across stop holdback without corruption");
+    CHECK(strstr(r.content.ptr ? r.content.ptr : "", "\xef\xbf\xbd") == NULL,
+          "no UTF-8 replacement character emitted during stop holdback");
+    sse_collect_free(&r);
+}
+
+static void test_tool_separator_keeps_formfeed_like_buffered_path(void) {
+    const char *chunks[] = {
+        "A\f",
+        "\n\n",
+        "<",
+        PIPE "DSML" PIPE "tool_calls><" PIPE "DSML" PIPE "invoke name=\"ok\"></" PIPE "DSML" PIPE "invoke></" PIPE "DSML" PIPE "tool_calls>"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, false, true, NULL, 0, 0, &r);
+    CHECK(r.had_tools && r.n_ids == 1, "tool emitted after formfeed prose");
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "A\f") == 0,
+          "formfeed preserved to match buffered path whitespace set");
+    sse_collect_free(&r);
+}
+
+static void test_stop_spanning_tool_opener_held_until_resolved(void) {
+    // Regression for P1: stop="中<tool_calls>\n" overlapping the tool opener.
+    // Case 1: stop completes on the next chunk -> 0 content leaked, 0 tools.
+    char *stops[] = {(char *)"\xe4\xb8\xad<tool_calls>\n"};
+    const int stop_len = (int)strlen(stops[0]);
+    {
+        const char *chunks[] = {
+            "\xe4\xb8\xad<tool_calls>",
+            "\n"
+        };
+        sse_collect_res r;
+        stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                                  true, false, true, stops, 1, stop_len, &r);
+        CHECK(!r.had_tools && r.n_ids == 0,
+              "stop spanning tool opener suppresses tool call");
+        CHECK((r.content.ptr ? r.content.len : 0) == 0,
+              "prose prefix of stop spanning tool opener is not leaked early");
+        sse_collect_free(&r);
+    }
+    // Case 2: next chunk diverges from stop -> prose emitted intact + tool emitted.
+    {
+        const char *chunks[] = {
+            "\xe4\xb8\xad<tool_calls>",
+            "<invoke name=\"ok\"></invoke></tool_calls>"
+        };
+        sse_collect_res r;
+        stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                                  true, false, true, stops, 1, stop_len, &r);
+        CHECK(r.had_tools && r.n_ids == 1,
+              "non-matching continuation emits tool after stop prefix resolves");
+        CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "\xe4\xb8\xad") == 0,
+              "held prose released intact once stop prefix fails to match");
+        sse_collect_free(&r);
+    }
+}
+
+static void test_stop_spanning_tool_separator_ws_suppresses_tool(void) {
+    // Regression for P2: stop="中\n" spans prose + held-back separator "\n" before "<".
+    char *stops[] = {(char *)"\xe4\xb8\xad\n"};
+    const int stop_len = (int)strlen(stops[0]);
+    const char *chunks[] = {
+        "\xe7\xad\x94\xe4\xb8\xad\n<",
+        "tool_calls><invoke name=\"ok\"></invoke></tool_calls>"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, sizeof(chunks)/sizeof(chunks[0]),
+                              true, false, true, stops, 1, stop_len, &r);
+    CHECK(!r.had_tools && r.n_ids == 0,
+          "stop spanning separator whitespace suppresses following tool call");
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "\xe7\xad\x94") == 0,
+          "content cut right before stop spanning separator whitespace");
+    sse_collect_free(&r);
+}
+
+static void test_stop_inside_split_tool_opener_chunk_invariant(void) {
+    // Regression for P1: stop="tool" inside "<tool_calls>" must behave
+    // identically whether delivered in one chunk or split as "<tool" + "_calls>...".
+    char *stops[] = {(char *)"tool"};
+    const char *one_chunk[] = {
+        "<tool_calls><invoke name=\"ok\"></invoke></tool_calls>"
+    };
+    const char *two_chunks[] = {
+        "<tool",
+        "_calls><invoke name=\"ok\"></invoke></tool_calls>"
+    };
+    sse_collect_res r1, r2;
+    stream_chunks_and_collect(one_chunk, 1, true, false, true, stops, 1, 4, &r1);
+    stream_chunks_and_collect(two_chunks, 2, true, false, true, stops, 1, 4, &r2);
+    CHECK(r1.had_tools && r1.n_ids == 1, "single chunk emits tool despite stop inside opener");
+    CHECK(r2.had_tools && r2.n_ids == 1, "split <tool + _calls> emits tool identically");
+    CHECK((r1.content.ptr ? r1.content.len : 0) == 0 &&
+          (r2.content.ptr ? r2.content.len : 0) == 0,
+          "both chunkings emit empty content for tool-only call");
+    sse_collect_free(&r1);
+    sse_collect_free(&r2);
+
+    // Counterexample: "<tool" followed by prose " box" diverges from opener, so stop="tool" fires.
+    const char *prose_one[] = {"<tool box"};
+    const char *prose_two[] = {"<tool", " box"};
+    stream_chunks_and_collect(prose_one, 1, true, false, false, stops, 1, 4, &r1);
+    stream_chunks_and_collect(prose_two, 2, true, false, false, stops, 1, 4, &r2);
+    CHECK(strcmp(r1.content.ptr ? r1.content.ptr : "", "<") == 0 &&
+          strcmp(r2.content.ptr ? r2.content.ptr : "", "<") == 0,
+          "diverged <tool box triggers stop identically across chunkings");
+    sse_collect_free(&r1);
+    sse_collect_free(&r2);
+}
+
+static void test_stop_after_literal_lt_chunk_invariant(void) {
+    // Regression for P2: "a < bSTOP" with stop="STOP" must emit "a < b"
+    // identically on non-final and final updates, for both has_tools=true/false.
+    char *stops[] = {(char *)"STOP"};
+    const char *chunks[] = {"a < bSTOP"};
+    for (int ht = 0; ht <= 1; ++ht) {
+        sse_collect_res r_nonfinal;
+        stream_chunks_and_collect(chunks, 1, ht != 0, false, false, stops, 1, 4, &r_nonfinal);
+        // Compare against single final=true call
+        ember_sse_stream st;
+        ember_buf sse = {0}, fin_content = {0};
+        ember_sse_init(&st, "cc", "m", 1700000000, ht != 0, false, false);
+        st.stops = stops;
+        st.n_stops = 1;
+        st.max_stop_len = 4;
+        ember_sse_update(&st, chunks[0], strlen(chunks[0]), true, &sse);
+        collect_field(sse.ptr ? sse.ptr : "", "content", &fin_content);
+        CHECK(strcmp(r_nonfinal.content.ptr ? r_nonfinal.content.ptr : "", "a < b") == 0,
+              "non-final stop after literal < preserves full prose up to stop");
+        CHECK(strcmp(fin_content.ptr ? fin_content.ptr : "", "a < b") == 0,
+              "final stop after literal < matches non-final prose");
+        ember_buf_free(&sse);
+        ember_buf_free(&fin_content);
+        ember_sse_free(&st);
+        sse_collect_free(&r_nonfinal);
+    }
+}
+
+static void test_stop_inside_tool_markup_with_has_tools_false_never_leaks(void) {
+    // Regression for P1: when has_tools=false and a stop appears inside an
+    // unexpected tool block, stop_pos must never overwrite ember_text_safe_limit()
+    // and leak tool markup/arguments as ordinary content.
+    char *stops[] = {(char *)"SECRET"};
+    const char *chunks[] = {
+        "prose\n\n<tool_calls><invoke name=\"leak\">arg=SECRET</invoke></tool_calls>"
+    };
+    sse_collect_res r;
+    stream_chunks_and_collect(chunks, 1, false, false, false, stops, 1, 6, &r);
+    CHECK(strcmp(r.content.ptr ? r.content.ptr : "", "prose") == 0,
+          "has_tools=false with stop inside tool block only emits pre-tool prose");
+    CHECK(strstr(r.content.ptr ? r.content.ptr : "", "tool_calls") == NULL &&
+          strstr(r.content.ptr ? r.content.ptr : "", "invoke") == NULL,
+          "no tool markup or arguments leaked through stop cut");
+    sse_collect_free(&r);
+}
+
+static void test_multiple_stops_earlier_prefix_defers_later_complete(void) {
+    // Regression for P2: stops=["X\n<tool_calls>", "\n"] must behave
+    // identically whether "X\n<tool_calls>" arrives in one chunk or split as
+    // "X\n" + "<tool_calls>".
+    char *stops[] = {(char *)"X\n<tool_calls>", (char *)"\n"};
+    const int max_len = (int)strlen(stops[0]);
+    const char *one_chunk[] = {"X\n<tool_calls><invoke name=\"ok\"></invoke></tool_calls>"};
+    const char *two_chunks[] = {"X\n", "<tool_calls><invoke name=\"ok\"></invoke></tool_calls>"};
+    sse_collect_res r1, r2, r_ctrl;
+    // Control with stops disabled confirms the payload carries a valid tool call.
+    stream_chunks_and_collect(one_chunk, 1, true, false, true, NULL, 0, 0, &r_ctrl);
+    CHECK(r_ctrl.had_tools && r_ctrl.n_ids == 1,
+          "control input without stops emits a real tool call");
+    sse_collect_free(&r_ctrl);
+
+    stream_chunks_and_collect(one_chunk, 1, true, false, true, stops, 2, max_len, &r1);
+    stream_chunks_and_collect(two_chunks, 2, true, false, true, stops, 2, max_len, &r2);
+    CHECK((r1.content.ptr ? r1.content.len : 0) == 0 &&
+          (r2.content.ptr ? r2.content.len : 0) == 0,
+          "earlier-starting stop wins identically across single and split chunks");
+    CHECK(!r1.had_tools && !r2.had_tools,
+          "suppressed tool in both single and split chunks");
+    sse_collect_free(&r1);
+    sse_collect_free(&r2);
+
+    // Counterexample: second chunk diverges ("Y"), so later complete stop "\n" fires.
+    const char *div_one[] = {"X\nY"};
+    const char *div_two[] = {"X\n", "Y"};
+    stream_chunks_and_collect(div_one, 1, true, false, false, stops, 2, max_len, &r1);
+    stream_chunks_and_collect(div_two, 2, true, false, false, stops, 2, max_len, &r2);
+    CHECK(strcmp(r1.content.ptr ? r1.content.ptr : "", "X") == 0 &&
+          strcmp(r2.content.ptr ? r2.content.ptr : "", "X") == 0,
+          "diverged earlier prefix falls back to later complete stop identically");
+    sse_collect_free(&r1);
+    sse_collect_free(&r2);
 }

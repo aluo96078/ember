@@ -92,6 +92,30 @@ const char *ember_find_tool_start(const char *s) {
     return best;
 }
 
+// Earliest '<' in [start, raw_len) whose suffix raw[i..raw_len) is a strict
+// prefix of some TOOL_STARTS[k], meaning a tool opener could still complete at
+// i on a later chunk. Returns raw_len when no live opener prefix exists.
+static size_t find_pending_tool_opener(const char *raw, size_t start,
+                                       size_t raw_len) {
+    size_t max_opener = 0;
+    for (size_t k = 0; k < N_TOOL_STARTS; k++) {
+        size_t len = strlen(TOOL_STARTS[k]);
+        if (len > max_opener) max_opener = len;
+    }
+    size_t scan = raw_len - start > max_opener ? raw_len - max_opener : start;
+    for (size_t i = scan; i < raw_len; i++) {
+        if (raw[i] != '<') continue;
+        size_t rem = raw_len - i;
+        for (size_t k = 0; k < N_TOOL_STARTS; k++) {
+            size_t len = strlen(TOOL_STARTS[k]);
+            if (rem < len && memcmp(raw + i, TOOL_STARTS[k], rem) == 0) {
+                return i;
+            }
+        }
+    }
+    return raw_len;
+}
+
 // Tool-calls END markers (closers of the openers above). Returns a pointer to
 // the byte AFTER the earliest complete end marker, or NULL. ds4 halts decoding
 // there so the model can't ramble after the call.
@@ -144,6 +168,10 @@ bool ember_sse_delivered_tool_markup(const ember_sse_stream *st) {
     return st && st->delivered_tool_markup;
 }
 
+static inline bool is_tool_sep_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 size_t ember_text_safe_limit(const char *raw, size_t start, size_t raw_len,
                              bool has_tools, bool final) {
     if (raw_len <= start) return raw_len;
@@ -172,13 +200,11 @@ size_t ember_text_safe_limit(const char *raw, size_t start, size_t raw_len,
             // ds4 trim_tool_separator_ws: drop whitespace before the marker so
             // the "\n\n" separator never leaks into content (the client would
             // echo it and the next turn's render would double it).
-            while (limit > start && isspace((unsigned char)raw[limit - 1])) limit--;
+            while (limit > start && is_tool_sep_ws((unsigned char)raw[limit - 1])) limit--;
             return ember_utf8_stream_safe_len(raw, start, limit, true);
         }
         if (!final) {
-            // Hold trailing whitespace (DSML separator is syntax, not text)…
-            while (limit > start && isspace((unsigned char)raw[limit - 1])) limit--;
-            // …and everything from the last '<' in the trailing window: it may
+            // Hold everything from the last '<' in the trailing window: it may
             // be the start of a marker split across tokens (every marker
             // begins with '<'). 80-byte scan matches ds4.
             const size_t kScan = 80;
@@ -189,6 +215,14 @@ size_t ember_text_safe_limit(const char *raw, size_t start, size_t raw_len,
                     break;
                 }
             }
+            // Hold trailing whitespace before the candidate boundary (raw_len
+            // or a pending '<'): DSML's "\n\n" separator is syntax, not text.
+            // Trimming AFTER the '<' scan prevents leaking "\n\n" into content
+            // when '<' arrives as a standalone token (which would otherwise
+            // double the separator on next-turn replay and miss the post-tool
+            // KV snapshot). If the '<' later turns out to be prose or the
+            // stream ends (final == true), the held bytes are emitted verbatim.
+            while (limit > start && is_tool_sep_ws((unsigned char)raw[limit - 1])) limit--;
         }
     }
     return ember_utf8_stream_safe_len(raw, start, limit, final);
@@ -539,32 +573,76 @@ void ember_sse_update(ember_sse_stream *st, const char *raw, size_t raw_len,
     }
 
     if (st->mode == EMBER_SSE_TEXT) {
-        const char *tool =
-            st->has_tools ? ember_find_tool_start(raw + st->emit_pos) : NULL;
+        // Detect any tool opener regardless of has_tools so stop scanning can
+        // never cross a tool opener and overwrite ember_text_safe_limit()'s
+        // markup holdback (only transition to EMBER_SSE_TOOL when has_tools).
+        const char *any_tool = ember_find_tool_start(raw + st->emit_pos);
+        const char *tool = st->has_tools ? any_tool : NULL;
         size_t limit =
             ember_text_safe_limit(raw, st->emit_pos, raw_len, st->has_tools, final);
         // Stop-sequence holdback (ds4 stop_list_stream_safe_len): cut visible
         // content at the earliest complete stop; otherwise hold back the last
         // (max_stop_len-1) bytes so a stop forming across tokens never leaks.
         bool stop_complete = false;
-        if (st->n_stops > 0 && limit > st->emit_pos) {
-            size_t cut = limit;
+        bool stop_prefix_blocks_tool = false;
+        if (st->n_stops > 0 && raw_len > st->emit_pos) {
+            size_t stop_scan_end = raw_len;
+            if (any_tool) {
+                stop_scan_end = (size_t)(any_tool - raw);
+            } else if (!final) {
+                stop_scan_end = find_pending_tool_opener(raw, st->emit_pos, raw_len);
+            }
+            if (stop_scan_end > raw_len) stop_scan_end = raw_len;
+
+            size_t stop_pos = raw_len;
+            size_t prefix_pos = raw_len;
             for (int si = 0; si < st->n_stops; si++) {
                 size_t slen = strlen(st->stops[si]);
                 if (!slen) continue;
-                for (size_t i = st->emit_pos; i + slen <= limit; i++) {
-                    if (memcmp(raw + i, st->stops[si], slen) == 0) {
-                        if (i < cut) cut = i;
-                        stop_complete = true;
-                        break;
+                for (size_t i = st->emit_pos; i < stop_scan_end; i++) {
+                    size_t rem = raw_len - i;
+                    if (rem >= slen) {
+                        if (memcmp(raw + i, st->stops[si], slen) == 0) {
+                            if (i < stop_pos) stop_pos = i;
+                            stop_complete = true;
+                            break;
+                        }
+                    } else if (!final && rem > 0) {
+                        if (memcmp(raw + i, st->stops[si], rem) == 0) {
+                            if (i < prefix_pos) prefix_pos = i;
+                            break;
+                        }
                     }
                 }
             }
-            if (!stop_complete && !final && st->max_stop_len > 1) {
-                size_t hold = (size_t)(st->max_stop_len - 1);
-                cut = limit > st->emit_pos + hold ? limit - hold : st->emit_pos;
+            if (stop_complete && !final && prefix_pos < stop_pos) {
+                // An earlier-starting stop is still a live prefix across
+                // raw[prefix_pos..raw_len): wait for the next chunk so a later
+                // complete stop cannot pre-empt it and break chunk-invariance.
+                stop_complete = false;
+                stop_prefix_blocks_tool = true;
+                size_t cut = prefix_pos < limit ? prefix_pos : limit;
+                limit = ember_utf8_stream_safe_len(raw, st->emit_pos, cut, false);
+            } else if (stop_complete) {
+                // Earliest stop is committed before any tool marker: release
+                // all prose up to stop_pos (including any literal '<' or
+                // whitespace held back speculatively).
+                limit = ember_utf8_stream_safe_len(raw, st->emit_pos, stop_pos, true);
+            } else if (!final && st->max_stop_len > 1) {
+                size_t cut = limit;
+                if (!any_tool) {
+                    size_t hold = (size_t)(st->max_stop_len - 1);
+                    cut = limit > st->emit_pos + hold ? limit - hold : st->emit_pos;
+                    cut = ember_utf8_stream_safe_len(raw, st->emit_pos, cut, false);
+                } else if (prefix_pos < raw_len) {
+                    // Tool opener is complete, but a stop still has a live
+                    // prefix starting before the opener and reaching raw_len.
+                    if (prefix_pos < cut) cut = prefix_pos;
+                    stop_prefix_blocks_tool = true;
+                    cut = ember_utf8_stream_safe_len(raw, st->emit_pos, cut, false);
+                }
+                limit = cut;
             }
-            limit = cut;
         }
         if (limit > st->emit_pos) {
             sse_chat_delta_n(st, "content", raw + st->emit_pos,
@@ -581,7 +659,7 @@ void ember_sse_update(ember_sse_stream *st, const char *raw, size_t raw_len,
         }
         if (stop_complete) {
             st->mode = EMBER_SSE_SUPPRESS;
-        } else if (tool) {
+        } else if (tool && !stop_prefix_blocks_tool) {
             st->tool_start = (size_t)(tool - raw);
             st->emit_pos = st->tool_start;
             st->mode = EMBER_SSE_TOOL;
