@@ -149,6 +149,12 @@ int ember_kv_sys_anchor(const ember_kv_cache *c, const int32_t *prompt, int n);
 int ember_kv_ladder_cut(const ember_kv_cache *c, const int32_t *prompt, int n,
                         int restore_len, int snap_cut);
 
+// 啟用 ladder 時的快照切點：冷提示詞（尚無完成回合）原本只能在錨點存一份；
+// 有了階梯檢查點後，錨點交給 ladder rung 保存，主快照改存完整 prompt，
+// 讓同一對話的下一回合可以整段還原。ladder=false 時與 ember_kv_snap_cut 相同。
+int ember_kv_snap_cut_ladder(ember_kv_cache *c, const int32_t *prompt, int n,
+                             bool ladder, int *is_cold_anchor);
+
 // 設定 <tool_result> 的 token 序列（最多 8 個 token；超過則停用 TOOL 判定）。
 void ember_kv_set_tool_open(ember_kv_cache *c, const int32_t *ids, int n);
 

@@ -2533,7 +2533,8 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         }
     }
     int snap_is_anchor = 0;
-    int snap_cut = ember_kv_snap_cut(&srv->kv, ids, n_prompt, &snap_is_anchor);
+    int snap_cut = ember_kv_snap_cut_ladder(&srv->kv, ids, n_prompt,
+                                            g_kv_ladder, &snap_is_anchor);
     // A cold-prompt anchor (shared system-prefix, no completed turn yet) is
     // expensive to rebuild, so tag it COLD for eviction protection; a completed
     // turn boundary is a routine waypoint.

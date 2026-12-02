@@ -357,6 +357,26 @@ static void test_anchor_protection_disabled(void) {
     ember_kv_free(&c);
 }
 
+static void test_snap_cut_ladder_promotes_cold_prompt(void) {
+    ember_kv_cache c;
+    ember_kv_init(&c, 8, U, A, E);
+    c.anchor_min = 3;
+    // 冷提示詞：[S S S S U q q A]（單回合，結尾是生成提示）
+    int32_t p[] = {100, 101, 102, 103, U, 200, 201, A};
+    int cold = -1;
+    CHECK(ember_kv_snap_cut_ladder(&c, p, 8, false, &cold) == 4 && cold == 1,
+          "停用 ladder：冷提示詞仍只存錨點（原行為）");
+    CHECK(ember_kv_snap_cut_ladder(&c, p, 8, true, &cold) == 8 && cold == 0,
+          "啟用 ladder：主快照改存完整 prompt");
+    CHECK(ember_kv_ladder_cut(&c, p, 8, 0, 8) == 4,
+          "錨點改由 ladder rung 保存");
+    // 已有完成回合的暖提示詞不受影響
+    int32_t w[] = {100, 101, 102, 103, U, 200, A, 300, E, U, 201, A};
+    CHECK(ember_kv_snap_cut_ladder(&c, w, 12, true, &cold) == 12 && cold == 0,
+          "暖提示詞切點不變（完整 prompt）");
+    ember_kv_free(&c);
+}
+
 int main(void) {
     printf("ember kv_cache tests\n");
     test_longest_prefix();
@@ -372,6 +392,7 @@ int main(void) {
     test_anchor_survives_eviction_pressure();
     test_anchor_cap_and_last_resort();
     test_anchor_protection_disabled();
+    test_snap_cut_ladder_promotes_cold_prompt();
     printf("──────────────────────────────\n  %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

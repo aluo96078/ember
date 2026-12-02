@@ -309,6 +309,19 @@ int ember_kv_ladder_cut(const ember_kv_cache *c, const int32_t *prompt, int n,
     return a;
 }
 
+int ember_kv_snap_cut_ladder(ember_kv_cache *c, const int32_t *prompt, int n,
+                             bool ladder, int *is_cold_anchor) {
+    int cold = 0;
+    int cut = ember_kv_snap_cut(c, prompt, n, &cold);
+    if (ladder && cold && cut > 0 && n > cut &&
+        ember_kv_sys_anchor(c, prompt, n) > 0) {
+        cut = n;      // 主快照 = 完整 prompt
+        cold = 0;     // 錨點改由 ladder rung（COLD）保存
+    }
+    if (is_cold_anchor) *is_cold_anchor = cold;
+    return cut;
+}
+
 void ember_kv_set_tool_open(ember_kv_cache *c, const int32_t *ids, int n) {
     if (!c) return;
     c->n_tool_open_ids = 0;
