@@ -122,7 +122,7 @@ public:
     // on a successful operation is rejected to prevent a scheduler spin.
     bool complete_prefill(ContinuousBatchSubmissionId submission_id,
                           ContinuousBatchSessionId id, int consumed_tokens,
-                          bool ok);
+                          bool ok, bool cancelled = false);
 
     // One completion per decode session in the current plan. terminal is EOS or
     // another clean stop. completed_tokens is the exact output width committed

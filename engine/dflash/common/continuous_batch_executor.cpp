@@ -17,7 +17,8 @@ bool ContinuousBatchExecutor::valid_prefill(
         const ContinuousBatchPlan &plan,
         const ContinuousBatchPrefillCompletion &result) const {
     if (plan.prefill_session == 0) return true;
-    if (!result.ok) return true;
+    if (!result.ok) return !result.cancelled || result.consumed_tokens == 0;
+    if (result.cancelled) return false;
     return result.consumed_tokens > 0 &&
            result.consumed_tokens <= plan.prefill_tokens;
 }
@@ -78,11 +79,11 @@ void ContinuousBatchExecutor::apply_prefill(
         const ContinuousBatchPlan &plan,
         const ContinuousBatchPrefillCompletion &result) {
     if (plan.prefill_session == 0) return;
-    if (!result.ok) ++stats_.backend_failures;
+    if (!result.ok && !result.cancelled) ++stats_.backend_failures;
     if (!scheduler_.complete_prefill(plan.submission_id,
                                      plan.prefill_session,
                                      result.consumed_tokens,
-                                     result.ok)) {
+                                     result.ok, result.cancelled)) {
         ++stats_.completion_rejections;
     }
 }
@@ -165,7 +166,7 @@ ContinuousBatchExecutor::run_once(std::int64_t now_us) {
             return run;
         }
         apply_prefill(plan, result);
-        if (!result.ok) {
+        if (!result.ok && !result.cancelled) {
             stats_.aborted_components += plan.decode_sessions.size();
             fail_decode(plan);
             return run;

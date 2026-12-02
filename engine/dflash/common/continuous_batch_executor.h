@@ -17,6 +17,10 @@ namespace dflash::common {
 struct ContinuousBatchPrefillCompletion {
     bool ok = false;
     int consumed_tokens = 0;
+    // ok=false because the session itself was cancelled (client gone) after
+    // the plan was dispatched, not because the engine failed. Only that
+    // session terminates; the other sessions in the same submission proceed.
+    bool cancelled = false;
 };
 
 struct ContinuousBatchDecodeCompletion {

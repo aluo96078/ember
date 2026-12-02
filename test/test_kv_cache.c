@@ -518,6 +518,80 @@ static void test_region_no_overflow(void) {
     ember_kv_free(&c);
 }
 
+static void test_commit_saved_ladder_and_prompt_on_disconnect(void) {
+    CHECK(ember_kv_should_commit_snapshot(true, true),
+          "gen_ok 且後端已存檔時應提交快照（即使客戶端中途斷線）");
+    CHECK(!ember_kv_should_commit_snapshot(true, false),
+          "後端未存檔時絕不提交快照");
+    CHECK(!ember_kv_should_commit_snapshot(false, true),
+          "後端生成失敗（!res.ok）時絕不提交快照");
+    CHECK(!ember_kv_should_commit_snapshot(false, false),
+          "失敗且未存檔時絕不提交快照");
+
+    ember_kv_cache c;
+    ember_kv_init(&c, 4, U, A, E);
+    c.anchor_min = 4;
+    int32_t p[64];
+    int n = build_conv(p);
+    int anchor = ember_kv_sys_anchor(&c, p, n);
+    CHECK(anchor > 0 && anchor < n, "建置包含 System+Tools 錨點的長 prompt");
+
+    // 情境 1：冷請求 prefill 在存完階梯錨點後、存完主快照前遭遇客戶端斷線。
+    ember_kv_snap_plan pl;
+    ember_kv_plan_snapshots(&c, p, n, 0, -1, true, true, &pl);
+    CHECK(!pl.promoted && pl.snap_cut == n && pl.snap_slot >= 0 &&
+          pl.ladder_cut == anchor && pl.ladder_slot >= 0 &&
+          pl.ladder_slot != pl.snap_slot,
+          "冷快取多輪對話雙槽規劃應同時預留主快照與階梯錨點");
+
+    const bool gen_ok = true;
+    const bool snap_saved_mid_cancel = false;
+    const bool ladder_saved_mid_cancel = true;
+    if (ember_kv_should_commit_snapshot(gen_ok, snap_saved_mid_cancel)) {
+        ember_kv_commit_ex(&c, pl.snap_slot, p, pl.snap_cut,
+                           pl.snap_is_sys_anchor);
+    } else {
+        ember_kv_release(&c, pl.snap_slot);
+    }
+    if (ember_kv_should_commit_snapshot(gen_ok, ladder_saved_mid_cancel)) {
+        CHECK(ember_kv_commit_ex(&c, pl.ladder_slot, p, pl.ladder_cut, true),
+              "斷線時仍應成功提交已存檔的階梯錨點");
+    } else {
+        ember_kv_release(&c, pl.ladder_slot);
+    }
+
+    // 客戶端立即重試同一份 prompt：應直接命中已提交的錨點，不再從 0% 重算。
+    int rslot = -1, rlen = 0;
+    ember_kv_diag d;
+    ember_kv_lookup_diag(&c, p, n, &rslot, &rlen, &d);
+    CHECK(rslot == pl.ladder_slot && rlen == anchor && d.anchor_ram_hit,
+          "重試時應命中先前斷線保留的階梯錨點");
+
+    // 情境 2：第二次請求從錨點續算至完整 prompt 並存完主快照後，於解碼中途斷線。
+    CHECK(ember_kv_pin(&c, rslot), "pin 已命中的錨點槽");
+    ember_kv_snap_plan pl2;
+    ember_kv_plan_snapshots(&c, p, n, rlen, rslot, true, true, &pl2);
+    CHECK(pl2.snap_cut == n && pl2.snap_slot >= 0 && pl2.snap_slot != rslot &&
+          pl2.ladder_slot < 0,
+          "已命中錨點後的重試只需單槽保存完整 prompt");
+    if (ember_kv_should_commit_snapshot(true, true)) {
+        CHECK(ember_kv_commit_ex(&c, pl2.snap_slot, p, pl2.snap_cut,
+                                 pl2.snap_is_sys_anchor),
+              "解碼中途斷線仍應提交已完成 prefill 的完整 prompt 快照");
+    } else {
+        ember_kv_release(&c, pl2.snap_slot);
+    }
+    ember_kv_unpin(&c, rslot);
+
+    // 第三次重試應直接 100% 命中完整 prompt。
+    int rslot2 = -1, rlen2 = 0;
+    ember_kv_lookup(&c, p, n, &rslot2, &rlen2);
+    CHECK(rslot2 == pl2.snap_slot && rlen2 == n,
+          "解碼斷線保留完整快照後，下一次重試應 100% 命中完整 prompt");
+
+    ember_kv_free(&c);
+}
+
 int main(void) {
     printf("ember kv_cache tests\n");
     test_longest_prefix();
@@ -540,6 +614,7 @@ int main(void) {
     test_plan_restore_covers_cold_anchor();
     test_lookup_diag_single_pass_matches();
     test_region_no_overflow();
+    test_commit_saved_ladder_and_prompt_on_disconnect();
     printf("──────────────────────────────\n  %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

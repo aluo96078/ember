@@ -13,8 +13,50 @@
 #include <string.h>
 #include <time.h>
 
-#define TOK_BASE 256   // ids 0..255 map to raw bytes; >=256 reserved/specials
-#define STUB_EOS 65535
+#define TOK_BASE           256   // ids 0..255 map to raw bytes; >=256 reserved/specials
+#define STUB_USER_TOK      256
+#define STUB_ASSISTANT_TOK 257
+#define STUB_EOS           65535
+#define STUB_PIPE          "\xef\xbd\x9c"
+#define STUB_USCORE        "\xe2\x96\x81"
+#define STUB_USER_STR      "<" STUB_PIPE "User" STUB_PIPE ">"
+#define STUB_ASST_STR      "<" STUB_PIPE "Assistant" STUB_PIPE ">"
+#define STUB_EOS_STR       "<" STUB_PIPE "end" STUB_USCORE "of" STUB_USCORE "sentence" STUB_PIPE ">"
+
+static bool stub_simulate_snapshots(void) {
+    const char *v = getenv("EMBER_STUB_SIMULATE_SNAPSHOTS");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+static long stub_env_delay_us(const char *name) {
+    const char *s = getenv(name);
+    if (!s || !s[0]) return 0;
+    long v = atol(s);
+    if (v < 0) return 0;
+    if (v > 5000000) return 5000000;
+    return v;
+}
+
+static bool stub_wait_prefill_cancel(const ember_gen_request *req, long wait_us) {
+    if (!req->on_prefill) return false;
+    if (wait_us <= 0) return !req->on_prefill(req->ud);
+    const long step_us = 10000;  // 10 ms poll granularity
+    long waited = 0;
+    while (waited < wait_us) {
+        if (!req->on_prefill(req->ud)) return true;
+        long chunk = wait_us - waited;
+        if (chunk > step_us) chunk = step_us;
+        struct timespec delay = {
+            .tv_sec = chunk / 1000000,
+            .tv_nsec = (chunk % 1000000) * 1000,
+        };
+        while (nanosleep(&delay, &delay) != 0) {}
+        waited += chunk;
+    }
+    return !req->on_prefill(req->ud);
+}
+
+#define STUB_MAX_SLOTS 64
 
 struct ember_backend {
     char *model_name;
@@ -23,6 +65,8 @@ struct ember_backend {
     atomic_int active;
     atomic_int max_active;
     atomic_ullong admissions;
+    // Simulated snapshot positions when EMBER_STUB_SIMULATE_SNAPSHOTS=1 (-1 = empty)
+    int   snap_pos[STUB_MAX_SLOTS];
     // token_text scratch: one-byte strings, indexed by byte value
     char  byte_str[256][2];
 };
@@ -44,6 +88,7 @@ ember_backend *ember_backend_load(const ember_backend_config *cfg, char **err) {
     b->n_ctx = cfg && cfg->max_ctx > 0 ? cfg->max_ctx : 65536;
     b->batch_sessions =
         cfg && cfg->batch_sessions > 1 ? cfg->batch_sessions : 1;
+    for (int i = 0; i < STUB_MAX_SLOTS; i++) b->snap_pos[i] = -1;
     for (int i = 0; i < 256; i++) { b->byte_str[i][0] = (char)i; b->byte_str[i][1] = 0; }
     return b;
 }
@@ -63,9 +108,31 @@ int ember_backend_encode(ember_backend *b, const char *text, int32_t **ids_out) 
         n > SIZE_MAX / sizeof(int32_t)) return -1;
     int32_t *ids = (int32_t *)malloc((n ? n : 1) * sizeof(int32_t));
     if (!ids) return -1;
-    for (size_t i = 0; i < n; i++) ids[i] = (unsigned char)text[i];
+    if (!stub_simulate_snapshots()) {
+        for (size_t i = 0; i < n; i++) ids[i] = (unsigned char)text[i];
+        *ids_out = ids;
+        return (int)n;
+    }
+    const size_t ulen = strlen(STUB_USER_STR);
+    const size_t alen = strlen(STUB_ASST_STR);
+    const size_t elen = strlen(STUB_EOS_STR);
+    size_t out_n = 0;
+    for (size_t i = 0; i < n; ) {
+        if (i + ulen <= n && memcmp(text + i, STUB_USER_STR, ulen) == 0) {
+            ids[out_n++] = STUB_USER_TOK;
+            i += ulen;
+        } else if (i + alen <= n && memcmp(text + i, STUB_ASST_STR, alen) == 0) {
+            ids[out_n++] = STUB_ASSISTANT_TOK;
+            i += alen;
+        } else if (i + elen <= n && memcmp(text + i, STUB_EOS_STR, elen) == 0) {
+            ids[out_n++] = STUB_EOS;
+            i += elen;
+        } else {
+            ids[out_n++] = (unsigned char)text[i++];
+        }
+    }
     *ids_out = ids;
-    return (int)n;
+    return (int)out_n;
 }
 
 const char *ember_backend_token_text(ember_backend *b, int32_t id) {
@@ -119,8 +186,65 @@ ember_gen_result ember_backend_generate(ember_backend *b,
     while (active > seen &&
            !atomic_compare_exchange_weak(&b->max_active, &seen, active)) {}
 
-    // Simulate a short prefill with a couple of keepalive ticks.
-    if (req->on_prefill) {
+    // Simulate a short prefill with keepalive ticks. When
+    // EMBER_STUB_SIMULATE_SNAPSHOTS=1 is set by server integration tests,
+    // mirror DeepSeek4Backend's two-phase snapshot save (ladder rung mid-prefill,
+    // prompt snapshot at end of prefill) and ok=true on prefill cancellation.
+    if (stub_simulate_snapshots()) {
+        const long tick_delay = stub_env_delay_us("EMBER_STUB_PREFILL_TICK_DELAY_US");
+        int restored = 0;
+        if (req->restore_slot >= 0 && req->restore_slot < STUB_MAX_SLOTS &&
+            b->snap_pos[req->restore_slot] > 0 &&
+            b->snap_pos[req->restore_slot] <= req->n_prompt) {
+            restored = b->snap_pos[req->restore_slot];
+        }
+        r.prefill_tokens = req->n_prompt - restored;
+        fprintf(stderr, "[stub] snap restore slot=%d pos=%d remaining=%d\n",
+                req->restore_slot, restored, r.prefill_tokens);
+        fflush(stderr);
+        if (req->ladder_slot >= 0 && req->ladder_slot < STUB_MAX_SLOTS &&
+            req->ladder_pos > 0) {
+            b->snap_pos[req->ladder_slot] = req->ladder_pos;
+            r.ladder_saved = true;
+            fprintf(stderr, "[stub] snap ladder_ready slot=%d pos=%d\n",
+                    req->ladder_slot, req->ladder_pos);
+            fflush(stderr);
+            if (stub_wait_prefill_cancel(req, tick_delay)) {
+                fprintf(stderr, "[stub] snap cancelled ladder=%d prompt=%d\n",
+                        r.ladder_saved ? 1 : 0, r.snapshot_saved ? 1 : 0);
+                fflush(stderr);
+                r.ok = true;
+                r.cancelled = true;
+                strcpy(r.finish_reason, "stop");
+                atomic_fetch_sub(&b->active, 1);
+                return r;
+            }
+        }
+        if (req->snap_slot >= 0 && req->snap_slot < STUB_MAX_SLOTS &&
+            req->snap_pos > 0) {
+            b->snap_pos[req->snap_slot] = req->snap_pos;
+            r.snapshot_saved = true;
+            fprintf(stderr, "[stub] snap prompt_ready slot=%d pos=%d\n",
+                    req->snap_slot, req->snap_pos);
+            fflush(stderr);
+            if (stub_wait_prefill_cancel(req, tick_delay)) {
+                fprintf(stderr, "[stub] snap cancelled ladder=%d prompt=%d\n",
+                        r.ladder_saved ? 1 : 0, r.snapshot_saved ? 1 : 0);
+                fflush(stderr);
+                r.ok = true;
+                r.cancelled = true;
+                strcpy(r.finish_reason, "stop");
+                atomic_fetch_sub(&b->active, 1);
+                return r;
+            }
+        } else if (req->on_prefill && !req->on_prefill(req->ud)) {
+            r.ok = true;
+            r.cancelled = true;
+            strcpy(r.finish_reason, "stop");
+            atomic_fetch_sub(&b->active, 1);
+            return r;
+        }
+    } else if (req->on_prefill) {
         for (int k = 0; k < 2; k++) {
             if (!req->on_prefill(req->ud)) {
                 r.cancelled = true;
@@ -274,7 +398,11 @@ bool ember_backend_validate(ember_backend *b, const int32_t *prompt,
 }
 
 bool        ember_backend_snapshot_now(ember_backend *b, int slot) { (void)b; (void)slot; return false; }
-int         ember_backend_snapshot_pos(const ember_backend *b, int slot) { (void)b; (void)slot; return -1; }
+int ember_backend_snapshot_pos(const ember_backend *b, int slot) {
+    if (!b || !stub_simulate_snapshots() || slot < 0 || slot >= STUB_MAX_SLOTS)
+        return -1;
+    return b->snap_pos[slot];
+}
 void        ember_backend_generation_release(ember_backend *b) { (void)b; }
 bool        ember_backend_batch_enabled(const ember_backend *b) {
     return b && b->batch_sessions > 1;
@@ -297,8 +425,11 @@ int32_t     ember_backend_eos_id(const ember_backend *b) { (void)b; return STUB_
 
 // Disk KV cache — no-op in the stub (no real KV to persist).
 bool ember_backend_disk_enabled(const ember_backend *b) { (void)b; return false; }
-// The stub never persists snapshots, so it cannot honour a ladder rung.
-bool ember_backend_supports_ladder(const ember_backend *b) { (void)b; return false; }
+// The stub never persists snapshots by default; tests opt in with
+// EMBER_STUB_SIMULATE_SNAPSHOTS=1 to exercise server-side ladder/prompt commits.
+bool ember_backend_supports_ladder(const ember_backend *b) {
+    return stub_simulate_snapshots() && b && !ember_backend_batch_enabled(b);
+}
 int  ember_backend_disk_prefix(ember_backend *b, const int32_t *p, int n) { (void)b;(void)p;(void)n; return 0; }
 bool ember_backend_disk_lookup(ember_backend *b, const int32_t *p, int len, int slot) { (void)b;(void)p;(void)len;(void)slot; return false; }
 bool ember_backend_disk_save(ember_backend *b, int slot, const int32_t *p, int cut, int reason) { (void)b;(void)slot;(void)p;(void)cut;(void)reason; return false; }

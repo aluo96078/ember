@@ -73,6 +73,8 @@ public:
         ContinuousBatchSessionId id) const override;
     ResidentBatchBackend::SessionStatus resident_session_status(
         ContinuousBatchSessionId id) const override;
+    void resident_session_poll_keepalive(
+        ContinuousBatchSessionId id) override;
     GenerateResult resident_session_result(
         ContinuousBatchSessionId id) const override;
     bool resident_session_snapshot(

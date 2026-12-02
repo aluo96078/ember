@@ -2722,6 +2722,21 @@ DeepSeek4Backend::resident_session_status(
     return status;
 }
 
+void DeepSeek4Backend::resident_session_poll_keepalive(
+        ContinuousBatchSessionId id) {
+    auto it = resident_sessions_.find(id);
+    if (it == resident_sessions_.end()) return;
+    ResidentSession &session = *it->second;
+    if (session.failed || session.cancelled || session.terminal ||
+        session.prefilled >= (int)session.request.prompt.size()) {
+        return;
+    }
+    if (!resident_prefill_check_keepalive(session.io)) {
+        session.cancelled = true;
+        session.terminal = true;
+    }
+}
+
 GenerateResult DeepSeek4Backend::resident_session_result(
         ContinuousBatchSessionId id) const {
     GenerateResult result;
@@ -2789,6 +2804,13 @@ ContinuousBatchPrefillCompletion DeepSeek4Backend::prefill(
         session.prefilled >= (int)session.request.prompt.size()) {
         return {};
     }
+    if (!resident_prefill_check_keepalive(session.io)) {
+        session.cancelled = true;
+        session.terminal = true;
+        ContinuousBatchPrefillCompletion cancelled;
+        cancelled.cancelled = true;   // zero tokens; not an engine failure
+        return cancelled;
+    }
 
     const int old_pos = session.prefilled;
     const int count = std::min(
@@ -2798,6 +2820,11 @@ ContinuousBatchPrefillCompletion DeepSeek4Backend::prefill(
         session.request.prompt.begin() + old_pos,
         session.request.prompt.begin() + old_pos + count);
 
+    const bool prev_inline_saved = session.inline_snapshot_saved;
+    const int slice_snap_pos = resident_prefill_slice_snap_pos(
+        prev_inline_saved, session.request.snap_pos);
+    const int slice_snap_slot = resident_prefill_slice_snap_slot(
+        prev_inline_saved, session.request.snap_slot);
     swap_resident_state(session);
     const auto t0 = Clock::now();
     int committed = -1;
@@ -2808,8 +2835,8 @@ ContinuousBatchPrefillCompletion DeepSeek4Backend::prefill(
             "DFLASH_DS4_SPEC_SHADOW_SUFFIX_ROWS", 4) > 0;
     try {
         committed = do_prefill(suffix, session.io, old_pos,
-                               session.request.snap_pos,
-                               session.request.snap_slot,
+                               slice_snap_pos,
+                               slice_snap_slot,
                                session.spec_eligible && !shadow_spec_capture,
                                session.request.force_exact_prefill);
     } catch (...) {
@@ -2820,6 +2847,8 @@ ContinuousBatchPrefillCompletion DeepSeek4Backend::prefill(
     }
     session.prefill_s += elapsed_s(t0);
     swap_resident_state(session);
+    session.inline_snapshot_saved = resident_prefill_accumulate_snapshot_saved(
+        prev_inline_saved, session.inline_snapshot_saved);
 
     if (committed < old_pos) {
         session.failed = true;
@@ -2843,7 +2872,7 @@ ContinuousBatchPrefillCompletion DeepSeek4Backend::prefill(
         }
         session.prefill_s += elapsed_s(shadow_t0);
     }
-    if (session.io.cancelled) {
+    if (session.io.cancelled || !resident_prefill_check_keepalive(session.io)) {
         session.cancelled = true;
         session.terminal = true;
     } else if (session.prefilled == (int)session.request.prompt.size() &&
@@ -3125,7 +3154,10 @@ ContinuousBatchMixedCompletion DeepSeek4Backend::execute_mixed(
         const std::vector<ContinuousBatchSessionId> &decode_sessions) {
     ContinuousBatchMixedCompletion mixed;
     mixed.prefill = prefill(prefill_session, requested_tokens);
-    if (!mixed.prefill.ok) {
+    // A prefill session that was cancelled at slice entry consumed nothing and
+    // touched no engine state, so the decode rows still run; only a real
+    // prefill failure aborts the whole submission.
+    if (!mixed.prefill.ok && !mixed.prefill.cancelled) {
         mixed.decode.reserve(decode_sessions.size());
         for (ContinuousBatchSessionId id : decode_sessions)
             mixed.decode.push_back({id, false, false});
@@ -3135,7 +3167,7 @@ ContinuousBatchMixedCompletion DeepSeek4Backend::execute_mixed(
     const bool decode_ok = std::all_of(
         mixed.decode.begin(), mixed.decode.end(),
         [](const ContinuousBatchDecodeCompletion &row) { return row.ok; });
-    if (!decode_ok) {
+    if (!decode_ok && mixed.prefill.ok) {
         auto it = resident_sessions_.find(prefill_session);
         if (it != resident_sessions_.end()) {
             it->second->failed = true;

@@ -422,6 +422,12 @@ if(Python3_Interpreter_FOUND)
             $<TARGET_FILE:ember-server>)
   set_tests_properties(continuous_batch_server PROPERTIES TIMEOUT 20)
   add_test(
+    NAME snapshot_disconnect_server
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_snapshot_disconnect_server.py
+            $<TARGET_FILE:ember-server>)
+  set_tests_properties(snapshot_disconnect_server PROPERTIES TIMEOUT 20)
+  add_test(
     NAME tool_safety_server
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_tool_safety_server.py

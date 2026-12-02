@@ -203,7 +203,8 @@ ContinuousBatchPlan ContinuousBatchScheduler::plan(std::int64_t now_us) {
 
 bool ContinuousBatchScheduler::complete_prefill(
         ContinuousBatchSubmissionId submission_id,
-        ContinuousBatchSessionId id, int consumed_tokens, bool ok) {
+        ContinuousBatchSessionId id, int consumed_tokens, bool ok,
+        bool cancelled) {
     Slot *slot = find(id);
     if (!slot ||
         slot->info.state != ContinuousBatchSessionState::PrefillInFlight ||
@@ -213,6 +214,10 @@ bool ContinuousBatchScheduler::complete_prefill(
     }
     if (!ok) {
         slot->in_flight_submission = 0;
+        if (cancelled && !slot->info.cancel_requested) {
+            slot->info.cancel_requested = true;
+            ++lifetime_stats_.cancellations;
+        }
         slot->info.state = slot->info.cancel_requested
             ? ContinuousBatchSessionState::Cancelled
             : ContinuousBatchSessionState::Failed;

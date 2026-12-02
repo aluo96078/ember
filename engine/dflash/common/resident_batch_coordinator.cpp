@@ -73,6 +73,9 @@ void ResidentBatchCoordinator::reconcile(std::int64_t now_us) {
             continue;
         }
 
+        if (state == ContinuousBatchSessionState::PrefillReady) {
+            backend_.resident_session_poll_keepalive(id);
+        }
         const ResidentBatchBackend::SessionStatus status =
             backend_.resident_session_status(id);
         if (status.failed) {
@@ -121,8 +124,12 @@ ResidentBatchCoordinator::result(ContinuousBatchSessionId id) const {
     }
     GenerateResult result = backend_.resident_session_result(id);
     if (info->state == ContinuousBatchSessionState::Failed && result.ok()) {
-        result.fail(GenerateErrorCode::BackendSpecific,
-                    "continuous batch submission failed");
+        const ResidentBatchBackend::SessionStatus status =
+            backend_.resident_session_status(id);
+        if (!status.cancelled) {
+            result.fail(GenerateErrorCode::BackendSpecific,
+                        "continuous batch submission failed");
+        }
     }
     return result;
 }

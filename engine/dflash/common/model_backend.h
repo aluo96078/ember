@@ -305,6 +305,38 @@ struct GenerateResult {
 // sampler/RNG and decode frontier) isolated per session while sharing weights.
 // Backends that do not implement this interface continue to use ModelBackend's
 // monolithic generate() API.
+// Resident continuous-batch prefill slices share one session-level
+// inline_snapshot_saved flag, while do_prefill() resets its per-call flag on
+// every slice. Once an earlier slice persists the prompt/anchor snapshot,
+// subsequent slices must skip re-saving and preserve the saved flag.
+inline int resident_prefill_slice_snap_pos(bool already_saved,
+                                           int req_snap_pos) {
+    return already_saved ? -1 : req_snap_pos;
+}
+
+inline int resident_prefill_slice_snap_slot(bool already_saved,
+                                            int req_snap_slot) {
+    return already_saved ? -1 : req_snap_slot;
+}
+
+inline bool resident_prefill_accumulate_snapshot_saved(bool prev_saved,
+                                                       bool slice_saved) {
+    return prev_saved || slice_saved;
+}
+// Check client liveness / keepalive across resident prefill slice boundaries.
+// do_prefill() only checks its internal keepalive timer every 4s within a single
+// call, so short slices could otherwise run an entire prompt after disconnect.
+// The server's on_prefill callback already throttles SSE keepalive writes to 4s
+// while checking ember_client_gone() on every invocation.
+inline bool resident_prefill_check_keepalive(DaemonIO &io) {
+    if (io.cancelled) return false;
+    if (io.on_prefill_keepalive && !io.on_prefill_keepalive()) {
+        io.cancelled = true;
+        return false;
+    }
+    return true;
+}
+
 struct ResidentBatchBackend : ContinuousBatchWorkBackend {
     struct SessionStatus {
         int prefilled_tokens = 0;
@@ -326,6 +358,11 @@ struct ResidentBatchBackend : ContinuousBatchWorkBackend {
         ContinuousBatchSessionId id) const = 0;
     virtual SessionStatus resident_session_status(
         ContinuousBatchSessionId id) const = 0;
+    // Optional pre-schedule liveness poll called by ResidentBatchCoordinator
+    // before dispatching another prefill slice. Default no-op for backends
+    // without a keepalive callback.
+    virtual void resident_session_poll_keepalive(
+        ContinuousBatchSessionId) {}
     virtual GenerateResult resident_session_result(
         ContinuousBatchSessionId id) const = 0;
     virtual bool resident_session_snapshot(

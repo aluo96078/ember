@@ -207,4 +207,14 @@ void ember_kv_plan_snapshots(ember_kv_cache *c, const int32_t *prompt, int n,
                              bool ladder_enabled, bool rung_supported,
                              ember_kv_snap_plan *plan);
 
+// 判斷是否應該提交已由後端保存的 prompt / ladder 快照：
+// prompt 與階梯快照只取決於不可變的 prompt 前綴，且後端只有在原子完成
+// snapshot_save() 後才會將 backend_saved 設為 true；因此即使客戶端在
+// prefill 中途或解碼途中斷線取消，只要本次生成未發生後端錯誤（gen_ok）
+// 且後端回報已存檔，就應保留並提交該快照，避免重試時從 0% 重跑冷 prefill。
+static inline bool ember_kv_should_commit_snapshot(bool gen_ok,
+                                                   bool backend_saved) {
+    return gen_ok && backend_saved;
+}
+
 #endif  // EMBER_KV_CACHE_H

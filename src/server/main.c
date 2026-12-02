@@ -2717,11 +2717,16 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         // snapshot. Gating on !res.cancelled instead poisons the cache — a failed
         // save still "succeeds" the generation, so the next lookup reports a hit
         // the backend can't honor (full re-prefill, no repair snapshot reserved).
+        // Do NOT gate on !g.disconnected: prompt/ladder snapshots depend only on
+        // the immutable prompt prefix and are saved atomically during prefill, so
+        // keeping them lets a retried request resume from the saved checkpoint.
         finish_prompt_snapshot(
             srv, be, snap_slot, ids, snap_cut,
-            res.ok && !g.disconnected && res.snapshot_saved, snap_reason, snap_is_sys_anchor);
-        finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
-                               res.ok && !g.disconnected && res.ladder_saved);
+            ember_kv_should_commit_snapshot(res.ok, res.snapshot_saved),
+            snap_reason, snap_is_sys_anchor);
+        finish_ladder_snapshot(
+            srv, be, &ladder_slot, ids, ladder_cut,
+            ember_kv_should_commit_snapshot(res.ok, res.ladder_saved));
         (void)continue_tool_started_in_think(
             srv, be, req, &greq, ids, n_prompt, started_thinking, &g, &res);
         bool unclosed_think_tool =
@@ -2965,9 +2970,11 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         ember_gen_result res = ember_backend_generate(be, &greq);
         finish_prompt_snapshot(
             srv, be, snap_slot, ids, snap_cut,
-            res.ok && !g.disconnected && res.snapshot_saved, snap_reason, snap_is_sys_anchor);
-        finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
-                               res.ok && !g.disconnected && res.ladder_saved);
+            ember_kv_should_commit_snapshot(res.ok, res.snapshot_saved),
+            snap_reason, snap_is_sys_anchor);
+        finish_ladder_snapshot(
+            srv, be, &ladder_slot, ids, ladder_cut,
+            ember_kv_should_commit_snapshot(res.ok, res.ladder_saved));
         (void)continue_tool_started_in_think(
             srv, be, req, &greq, ids, n_prompt, started_thinking, &g, &res);
         bool unclosed_think_tool =
@@ -3168,9 +3175,11 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         // #2: commit only on a real backend snapshot save (see streaming path).
         finish_prompt_snapshot(
             srv, be, snap_slot, ids, snap_cut,
-            res.ok && !g.disconnected && res.snapshot_saved, snap_reason, snap_is_sys_anchor);
-        finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
-                               res.ok && !g.disconnected && res.ladder_saved);
+            ember_kv_should_commit_snapshot(res.ok, res.snapshot_saved),
+            snap_reason, snap_is_sys_anchor);
+        finish_ladder_snapshot(
+            srv, be, &ladder_slot, ids, ladder_cut,
+            ember_kv_should_commit_snapshot(res.ok, res.ladder_saved));
         // Non-stream responses are atomic: never present partial output as a
         // successful completion or retain it in exact-tool replay memory.
         if (!res.ok) {
@@ -3185,6 +3194,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
             ember_buf_free(&g.scratch);
             goto ns_done;
         }
+        // Client already disconnected during prefill/decode; snapshots above
+        // have been settled, so skip hidden continuations/retries and response.
+        if (g.disconnected) goto ns_abort;
 
         (void)continue_tool_started_in_think(
             srv, be, req, &greq, ids, n_prompt, started_thinking, &g, &res);
@@ -3197,11 +3209,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
                                     : "backend generation failed",
                 "server_error",
                 res.error_code[0] ? res.error_code : "internal_error");
-            ember_buf_free(&g.acc);
-            free(g.gen_ids);
-            ember_buf_free(&g.scratch);
-            goto ns_done;
+            goto ns_abort;
         }
+        if (g.disconnected) goto ns_abort;
         bool unclosed_think_tool =
             tool_started_in_unclosed_think(&g, started_thinking);
 
@@ -3217,11 +3227,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
                                     : "backend generation failed",
                 "server_error",
                 res.error_code[0] ? res.error_code : "internal_error");
-            ember_buf_free(&g.acc);
-            free(g.gen_ids);
-            ember_buf_free(&g.scratch);
-            goto ns_done;
+            goto ns_abort;
         }
+        if (g.disconnected) goto ns_abort;
         // A replacement attempt is a fresh decode and can itself start its
         // tool stanza before </think>. retry_malformed_tool_call applies the
         // bounded close continuation; if it could not, preserve the typed
@@ -3530,6 +3538,7 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         free(content_trimmed);
         free(content_stop);
         free(reasoning);
+    ns_abort:
         ember_buf_free(&g.acc);
         free(g.gen_ids);  // B3 L2
         ember_buf_free(&g.scratch);
