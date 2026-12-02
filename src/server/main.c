@@ -37,6 +37,8 @@
 
 #define PIPE "\xef\xbd\x9c"  // U+FF5C
 static bool g_enable_cors;
+// Checkpoint ladder（System+Tools 錨點階梯）。EMBER_KV_LADDER=0 可停用。
+static bool g_kv_ladder = true;
 // Off-by-default token forensic trace. Each committed output token is logged as
 // an id plus exact decoded bytes, making model-selected whitespace distinguishable
 // from detokenizer/SSE joining without changing the wire response.
@@ -157,6 +159,21 @@ static int32_t marker_id(ember_backend *be, const char *s) {
     int32_t r = (n == 1) ? ids[0] : -1;
     free(ids);
     return r;
+}
+
+// 必須在持有 state_lock 時呼叫。包住 ember_kv_reserve()，若該次保留淘汰了
+// 某個 entry，印出被淘汰 slot 的長度與原因（kv reuse 診斷）。
+static int kv_reserve_logged(ember_kv_cache *kv, const char *purpose) {
+    int slot = ember_kv_reserve(kv);
+    if (kv->last_evict_reason != EMBER_KV_EVICT_NONE) {
+        fprintf(stderr,
+                "[ember] kv evict: purpose=%s slot=%d len=%d reason=%s%s\n",
+                purpose ? purpose : "?", kv->last_evict_slot,
+                kv->last_evict_len,
+                ember_kv_evict_reason_name(kv->last_evict_reason),
+                kv->last_evict_anchor ? " anchor=1" : "");
+    }
+    return slot;
 }
 
 static long now_unix(void) { return (long)time(NULL); }
@@ -831,7 +848,7 @@ static void snapshot_post_toolcall(ember_server *srv, ember_backend *be,
         return;
     }
     pthread_mutex_lock(&srv->state_lock);
-    int slot = ember_kv_reserve(&srv->kv);
+    int slot = kv_reserve_logged(&srv->kv, "post_tool");
     pthread_mutex_unlock(&srv->state_lock);
     if (slot < 0) {
         fprintf(stderr,
@@ -915,7 +932,7 @@ static void snapshot_post_toolcall(ember_server *srv, ember_backend *be,
 
 static void finish_prompt_snapshot(ember_server *srv, ember_backend *be,
                                    int slot, const int32_t *ids, int cut,
-                                   bool saved, int reason) {
+                                   bool saved, int reason, bool anchor) {
     if (slot < 0) return;
     // Keep the physical slot reserved until any durable copy has completed.
     // Only then publish the logical prefix, so another session cannot restore
@@ -923,9 +940,32 @@ static void finish_prompt_snapshot(ember_server *srv, ember_backend *be,
     if (saved && ember_backend_disk_enabled(be))
         (void)ember_backend_disk_save(be, slot, ids, cut, reason);
     pthread_mutex_lock(&srv->state_lock);
-    if (!saved || !ember_kv_commit(&srv->kv, slot, ids, cut))
+    // 主快照恰好落在 System+Tools 錨點（冷請求）時，同樣標記為受保護錨點。
+    if (!saved || !ember_kv_commit_ex(&srv->kv, slot, ids, cut, anchor))
         ember_kv_release(&srv->kv, slot);
     pthread_mutex_unlock(&srv->state_lock);
+}
+
+// Checkpoint ladder：prefill 途中於 System+Tools 錨點額外保存的完整快照
+// （raw_kv ring、壓縮器狀態、hc_state、n_comp 與 comp_kv 前綴）。只有後端
+// 回報真正存檔（ladder_saved）才發佈邏輯前綴；磁碟副本以 COLD 原因保存，
+// 享有淘汰保護。*slot 處理後設為 -1，使本函式可重複呼叫（run_done 保底）。
+static void finish_ladder_snapshot(ember_server *srv, ember_backend *be,
+                                   int *slot, const int32_t *ids, int cut,
+                                   bool saved) {
+    if (!slot || *slot < 0) return;
+    const int s = *slot;
+    *slot = -1;
+    if (saved && ember_backend_disk_enabled(be))
+        (void)ember_backend_disk_save(be, s, ids, cut, EMBER_KV_SAVE_COLD);
+    pthread_mutex_lock(&srv->state_lock);
+    bool committed = saved && ember_kv_commit_ex(&srv->kv, s, ids, cut, true);
+    if (!committed)
+        ember_kv_release(&srv->kv, s);
+    pthread_mutex_unlock(&srv->state_lock);
+    fprintf(stderr,
+            "[ember] kv ladder: anchor=%d slot=%d %s\n", cut, s,
+            committed ? "committed" : "not saved (released)");
 }
 
 static void remember_tool_block(ember_server *srv, ember_backend *be,
@@ -1364,7 +1404,7 @@ static bool continue_tool_started_in_think(
            (size_t)n_inject * sizeof(*combined));
 
     pthread_mutex_lock(&srv->state_lock);
-    int recovery_slot = ember_kv_reserve(&srv->kv);
+    int recovery_slot = kv_reserve_logged(&srv->kv, "recovery");
     pthread_mutex_unlock(&srv->state_lock);
     bool parked = recovery_slot >= 0 &&
                   ember_backend_snapshot_now(be, recovery_slot);
@@ -1430,6 +1470,8 @@ static bool continue_tool_started_in_think(
         continuation.restore_slot = parked ? recovery_slot : -1;
         continuation.snap_slot = -1;
         continuation.snap_pos = -1;
+        continuation.ladder_slot = -1;
+        continuation.ladder_pos = -1;
         continuation.on_token = on_token;
         continuation.on_prefill = on_prefill;
         continuation.ud = &next;
@@ -1762,7 +1804,7 @@ static bool retry_malformed_tool_call(
     // Park the current post-generation KV when the backend can do so. A failed
     // park only costs a full prefill; it never changes recovery correctness.
     pthread_mutex_lock(&srv->state_lock);
-    int recovery_slot = ember_kv_reserve(&srv->kv);
+    int recovery_slot = kv_reserve_logged(&srv->kv, "recovery");
     pthread_mutex_unlock(&srv->state_lock);
     bool parked = recovery_slot >= 0 &&
                   ember_backend_snapshot_now(be, recovery_slot);
@@ -1793,6 +1835,8 @@ static bool retry_malformed_tool_call(
     retry.restore_slot = parked ? recovery_slot : -1;
     retry.snap_slot = -1;
     retry.snap_pos = -1;
+    retry.ladder_slot = -1;
+    retry.ladder_pos = -1;
     retry.on_token = on_token;
     // Atomic recovery is still client-owned work. Poll liveness throughout its
     // potentially long prefill even though it emits no SSE keepalive.
@@ -2281,7 +2325,7 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         int compaction_slot = -1;
         if (ember_backend_disk_enabled(be)) {
             pthread_mutex_lock(&srv->state_lock);
-            compaction_slot = ember_kv_reserve(&srv->kv);
+            compaction_slot = kv_reserve_logged(&srv->kv, "compaction");
             pthread_mutex_unlock(&srv->state_lock);
         }
         bool compacted = ember_compact_request(
@@ -2476,6 +2520,11 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     bool restore_pinned = false;
     pthread_mutex_lock(&srv->state_lock);
     ember_kv_lookup(&srv->kv, ids, n_prompt, &restore_slot, &restore_len);
+    // LCP 診斷：與所有 RAM slot 比對最長共同前綴與首次分歧位置（只記長度、
+    // 位置與結構區域，不印出任何原文）。
+    ember_kv_diag kdiag;
+    ember_kv_diagnose(&srv->kv, ids, n_prompt, &kdiag);
+    const int ram_hit_len = restore_len;
     if (restore_slot >= 0) {
         restore_pinned = ember_kv_pin(&srv->kv, restore_slot);
         if (!restore_pinned) {
@@ -2490,6 +2539,8 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     // turn boundary is a routine waypoint.
     const int snap_reason =
         snap_is_anchor ? EMBER_KV_SAVE_COLD : EMBER_KV_SAVE_NORMAL;
+    const bool snap_is_sys_anchor =
+        snap_cut > 0 && snap_cut == kdiag.sys_anchor;
     pthread_mutex_unlock(&srv->state_lock);
     // Compare the resident hit with the cross-restart disk cache. A shorter
     // resident ancestor must not mask a newer post-tool snapshot on disk: at
@@ -2497,16 +2548,26 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     // Keep the resident snapshot pinned until the longer disk checkpoint has
     // loaded and committed successfully, so an I/O failure still has a safe
     // fallback.
+    double disk_probe_ms = 0.0, disk_load_ms = -1.0;
+    int disk_prefix_len = 0;
+    bool disk_loaded = false;
     if (ember_backend_disk_enabled(be)) {
+        const double disk_probe_t0 = monotonic_now();
         int dl = ember_backend_disk_prefix(be, ids, n_prompt);
+        disk_probe_ms = (monotonic_now() - disk_probe_t0) * 1000.0;
+        disk_prefix_len = dl;
         int disk_slot = -1;
         if (dl > restore_len) {
             pthread_mutex_lock(&srv->state_lock);
-            disk_slot = ember_kv_reserve(&srv->kv);
+            disk_slot = kv_reserve_logged(&srv->kv, "disk_restore");
             pthread_mutex_unlock(&srv->state_lock);
         }
+        const double disk_load_t0 = monotonic_now();
         bool loaded = disk_slot >= 0 &&
                       ember_backend_disk_lookup(be, ids, dl, disk_slot);
+        if (disk_slot >= 0)
+            disk_load_ms = (monotonic_now() - disk_load_t0) * 1000.0;
+        disk_loaded = loaded;
         pthread_mutex_lock(&srv->state_lock);
         if (loaded &&
             ember_kv_commit(&srv->kv, disk_slot, ids, dl) &&
@@ -2524,7 +2585,7 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     int snap_slot = -1;
     if (snap_cut > restore_len && snap_cut > 0 && snap_cut <= n_prompt) {
         pthread_mutex_lock(&srv->state_lock);
-        snap_slot = ember_kv_reserve(&srv->kv);
+        snap_slot = kv_reserve_logged(&srv->kv, "prompt_snapshot");
         pthread_mutex_unlock(&srv->state_lock);
     }
     // Never snapshot into the slot we're restoring from (would alias the source).
@@ -2534,9 +2595,30 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         pthread_mutex_unlock(&srv->state_lock);
         snap_slot = -1;
     }
+    // Checkpoint ladder：還原長度尚未覆蓋 System+Tools 錨點時（新對話、
+    // compaction 後、歷史中段被改寫），在 prefill 途中於錨點額外保存一份完整
+    // 快照。DeepSeek-V4 的 raw_kv 環形緩衝／壓縮器滾動狀態／hc_state 不能從較長
+    // 快照截斷回去，所以錨點必須在 prefill 經過該位置時當場保存。
+    int ladder_slot = -1, ladder_cut = -1;
+    if (g_kv_ladder) {
+        pthread_mutex_lock(&srv->state_lock);
+        ladder_cut = ember_kv_ladder_cut(&srv->kv, ids, n_prompt, restore_len,
+                                         snap_slot >= 0 ? snap_cut : -1);
+        if (ladder_cut > 0) {
+            ladder_slot = kv_reserve_logged(&srv->kv, "ladder_anchor");
+            if (ladder_slot >= 0 &&
+                (ladder_slot == restore_slot || ladder_slot == snap_slot)) {
+                ember_kv_release(&srv->kv, ladder_slot);
+                ladder_slot = -1;
+            }
+        }
+        pthread_mutex_unlock(&srv->state_lock);
+    }
     greq.restore_slot = restore_slot;
     greq.snap_slot = snap_slot;
     greq.snap_pos = snap_slot >= 0 ? snap_cut : -1;
+    greq.ladder_slot = ladder_slot;
+    greq.ladder_pos = ladder_slot >= 0 ? ladder_cut : -1;
 
     // KV reuse is otherwise only visible as an absence: a turn that re-prefills
     // its whole context looks identical to one that never had a snapshot to
@@ -2549,6 +2631,21 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
             n_prompt, restore_len,
             n_prompt > 0 ? 100.0 * restore_len / n_prompt : 0.0,
             restore_slot, snap_slot >= 0 ? snap_cut : -1);
+    // 診斷明細：ram_hit = RAM 前綴命中長度；lcp/diverge_pos = 與所有 RAM slot
+    // 的最長共同前綴與首次分歧位置（-1 = 該 slot 完全是前綴）；region = 分歧點
+    // 所在結構區；disk_prefix/disk_load_ms = 磁碟快取最長前綴與載入耗時
+    // （-1 = 未載入）；anchor/ladder = System+Tools 錨點位置與本次階梯保存點。
+    fprintf(stderr,
+            "[ember] kv diag: ram_slots=%d ram_hit=%d lcp=%d lcp_slot=%d "
+            "lcp_entry_len=%d diverge_pos=%d region=%s disk_prefix=%d "
+            "disk_probe_ms=%.1f disk_load_ms=%.1f disk_loaded=%d "
+            "anchor=%d anchor_cached=%d ladder=%d ladder_slot=%d\n",
+            kdiag.n_entries, ram_hit_len, kdiag.best_lcp, kdiag.best_lcp_slot,
+            kdiag.best_lcp_len, kdiag.diverge_pos,
+            ember_kv_region_name(kdiag.diverge_region), disk_prefix_len,
+            disk_probe_ms, disk_load_ms, disk_loaded ? 1 : 0,
+            kdiag.sys_anchor, kdiag.anchor_cached ? 1 : 0,
+            ladder_slot >= 0 ? ladder_cut : -1, ladder_slot);
 
     int max_stop_len = 0;
     for (int si = 0; si < req->n_stop; si++) {
@@ -2563,7 +2660,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         ember_buf_free(&hdr);
         if (!header_ok) {
             finish_prompt_snapshot(srv, be, snap_slot, ids, snap_cut,
-                                   false, snap_reason);
+                                   false, snap_reason, snap_is_sys_anchor);
+            finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
+                                   false);
             goto run_done;
         }
 
@@ -2590,7 +2689,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         if (!role_ok) {
             ember_sse_free(&st);
             finish_prompt_snapshot(srv, be, snap_slot, ids, snap_cut,
-                                   false, snap_reason);
+                                   false, snap_reason, snap_is_sys_anchor);
+            finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
+                                   false);
             goto run_done;
         }
         gen_ctx g = {0};
@@ -2617,7 +2718,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         // the backend can't honor (full re-prefill, no repair snapshot reserved).
         finish_prompt_snapshot(
             srv, be, snap_slot, ids, snap_cut,
-            res.ok && !g.disconnected && res.snapshot_saved, snap_reason);
+            res.ok && !g.disconnected && res.snapshot_saved, snap_reason, snap_is_sys_anchor);
+        finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
+                               res.ok && !g.disconnected && res.ladder_saved);
         (void)continue_tool_started_in_think(
             srv, be, req, &greq, ids, n_prompt, started_thinking, &g, &res);
         bool unclosed_think_tool =
@@ -2799,7 +2902,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         ember_buf_free(&hdr);
         if (!header_ok) {
             finish_prompt_snapshot(srv, be, snap_slot, ids, snap_cut,
-                                   false, snap_reason);
+                                   false, snap_reason, snap_is_sys_anchor);
+            finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
+                                   false);
             goto run_done;
         }
 
@@ -2825,7 +2930,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
             ember_protocol_stream_free(&protocol);
             ember_sse_free(&splitter);
             finish_prompt_snapshot(srv, be, snap_slot, ids, snap_cut,
-                                   false, snap_reason);
+                                   false, snap_reason, snap_is_sys_anchor);
+            finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
+                                   false);
             goto run_done;
         }
 
@@ -2857,7 +2964,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         ember_gen_result res = ember_backend_generate(be, &greq);
         finish_prompt_snapshot(
             srv, be, snap_slot, ids, snap_cut,
-            res.ok && !g.disconnected && res.snapshot_saved, snap_reason);
+            res.ok && !g.disconnected && res.snapshot_saved, snap_reason, snap_is_sys_anchor);
+        finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
+                               res.ok && !g.disconnected && res.ladder_saved);
         (void)continue_tool_started_in_think(
             srv, be, req, &greq, ids, n_prompt, started_thinking, &g, &res);
         bool unclosed_think_tool =
@@ -3058,7 +3167,9 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
         // #2: commit only on a real backend snapshot save (see streaming path).
         finish_prompt_snapshot(
             srv, be, snap_slot, ids, snap_cut,
-            res.ok && !g.disconnected && res.snapshot_saved, snap_reason);
+            res.ok && !g.disconnected && res.snapshot_saved, snap_reason, snap_is_sys_anchor);
+        finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut,
+                               res.ok && !g.disconnected && res.ladder_saved);
         // Non-stream responses are atomic: never present partial output as a
         // successful completion or retain it in exact-tool replay memory.
         if (!res.ok) {
@@ -3424,6 +3535,8 @@ static void run_chat(ember_server *srv, ember_chat_request *req, int fd) {
     ns_done: ;
     }
 run_done:
+    // 保底：任何提早結束的路徑都不能洩漏階梯 slot 的保留。
+    finish_ladder_snapshot(srv, be, &ladder_slot, ids, ladder_cut, false);
     free(tool_grammar);
     atomic_fetch_sub(&srv->busy, 1);
     atomic_fetch_add(&srv->served, 1);
@@ -4072,6 +4185,9 @@ static int run_backend_validation(ember_backend *be, const char *path,
         "\"batch\":{\"checked\":%s,\"exact\":%s,\"rows\":%d,\"tokens\":%d,"
         "\"spec_required\":%s,\"spec_rows\":%d,"
         "\"spec_accept_rate\":%.6f},"
+        "\"ladder\":{\"checked\":%s,\"exact\":%s,\"pos\":%d,\"tokens\":%d,"
+        "\"logits_exact\":%s,\"split_logit_maxdiff\":%.6g,"
+        "\"cold_logit_maxdiff\":%.6g},"
         "\"mismatch\":{\"index\":%d,\"expected\":%d,\"actual\":%d},"
         "\"detail\":",
         report.ok ? "true" : "false", n_prompt, n_gen,
@@ -4086,6 +4202,11 @@ static int run_backend_validation(ember_backend *be, const char *path,
         report.batch_rows, report.batch_tokens,
         report.batch_spec_required ? "true" : "false",
         report.batch_spec_rows, report.batch_spec_accept_rate,
+        report.ladder_checked ? "true" : "false",
+        report.ladder_exact ? "true" : "false",
+        report.ladder_pos, report.ladder_tokens,
+        report.ladder_logits_exact ? "true" : "false",
+        report.ladder_logit_maxdiff, report.ladder_cold_logit_maxdiff,
         report.mismatch_index, report.expected_token, report.actual_token);
     ember_json_escape(&out, report.detail);
     ember_buf_puts(&out, "}\n");
@@ -4363,6 +4484,32 @@ int main(int argc, char **argv) {
                   marker_id(be, "<" PIPE "User" PIPE ">"),
                   marker_id(be, "<" PIPE "Assistant" PIPE ">"),
                   ember_backend_eos_id(be));
+    {
+        // Checkpoint ladder 設定：EMBER_KV_LADDER=0 停用；
+        // EMBER_KV_ANCHOR_PROTECT=<n> 同時保護的錨點數（預設 2，0 = 不保護）。
+        const char *lad = getenv("EMBER_KV_LADDER");
+        g_kv_ladder = !(lad && lad[0] == '0' && lad[1] == '\0');
+        const char *prot = getenv("EMBER_KV_ANCHOR_PROTECT");
+        if (prot && prot[0]) {
+            char *end = NULL;
+            long v = strtol(prot, &end, 10);
+            if (end && *end == '\0' && v >= 0 && v <= EMBER_KV_MAX_SLOTS)
+                srv.kv.anchor_protect_max = (int)v;
+            else
+                fprintf(stderr,
+                        "[ember] ignoring invalid EMBER_KV_ANCHOR_PROTECT=%s\n",
+                        prot);
+        }
+        // 分歧區域判定用的 <tool_result> token 序列（只比對 id，不記錄原文）。
+        int32_t *tro = NULL;
+        int ntro = ember_backend_encode(be, "<tool_result>", &tro);
+        if (ntro > 0) ember_kv_set_tool_open(&srv.kv, tro, ntro);
+        free(tro);
+        fprintf(stderr,
+                "[ember] kv ladder: %s anchor_protect=%d tool_open_tokens=%d\n",
+                g_kv_ladder ? "enabled" : "disabled",
+                srv.kv.anchor_protect_max, srv.kv.n_tool_open_ids);
+    }
     ember_tool_memory_init(&srv.tool_mem, 512, 64u * 1024u * 1024u);
     ember_continuation_init(&srv.continuations, 64,
                             128u * 1024u * 1024u);

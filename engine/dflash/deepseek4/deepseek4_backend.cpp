@@ -1225,7 +1225,9 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
                                   int snap_pos,
                                   int snap_slot,
                                   bool allow_spec_capture,
-                                  bool force_exact_prefill) {
+                                  bool force_exact_prefill,
+                                  int ladder_pos,
+                                  int ladder_slot) {
     // The all-hot layer-range path supports causal chunked prefill. The
     // optimized graph snapshots the previous raw SWA window, attends over
     // that snapshot plus the current ubatch, and commits only the final SWA
@@ -1256,6 +1258,14 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     } mode_guard{cache_, cache_.prefill_mode};
     int pos = kv_offset;
     inline_snapshot_saved_ = false;  // set true below iff we persist the snapshot
+    ladder_snapshot_saved_ = false;
+    // Checkpoint ladder: a rung at or before the restored frontier is already
+    // covered; one past the prompt end can never be reached.
+    if (ladder_slot < 0 || ladder_pos <= kv_offset ||
+        ladder_pos >= kv_offset + (int)tokens.size()) {
+        ladder_pos = -1;
+        ladder_slot = -1;
+    }
     // New sequence: clear the cache buffer so compressor state double-buffers
     // and compressed-KV rows start from zeros, exactly like a fresh server.
     // Without this, the first flush windows of a request pool over the
@@ -1364,9 +1374,16 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         const int proposed = capture_exact
             ? 1
             : std::min(step_chunk, n_total - i);
+        // Stop each chunk exactly at the nearest pending checkpoint (main
+        // snapshot or ladder rung) so every snapshot holds the exact
+        // compressor/HC/raw-SWA state of its own boundary.
+        int next_ck = snap_slot >= 0 ? snap_pos : -1;
+        if (ladder_slot >= 0 && ladder_pos > pos &&
+            (next_ck <= pos || ladder_pos < next_ck)) {
+            next_ck = ladder_pos;
+        }
         int n_tok = clamp_prefill_chunk(
-            proposed, i, pos,
-            snap_slot >= 0 ? snap_pos : -1,
+            proposed, i, pos, next_ck,
             capture_spec_features ? spec_capture_from : -1);
 
         // Embed tokens
@@ -1389,6 +1406,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         const bool need_step_logits =
             i + n_tok == n_total ||
             (snap_slot >= 0 && snap_pos > 0 && pos + n_tok == snap_pos) ||
+            (ladder_slot >= 0 && pos + n_tok == ladder_pos) ||
             (hp && hp->all_logits_out);
         {
             static const long ember_min_avail_mb = []() {
@@ -1452,6 +1470,20 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         pos += n_tok;
         cache_.cur_pos = pos;
         i += n_tok;
+
+        if (ladder_slot >= 0 && pos == ladder_pos) {
+            if (snapshot_save(ladder_slot)) {
+                ladder_snapshot_saved_ = true;
+                std::fprintf(stderr, "[snap] ladder slot=%d cur_pos=%d\n",
+                             ladder_slot, pos);
+            } else {
+                std::fprintf(stderr,
+                             "[snap] ladder save failed slot=%d cur_pos=%d\n",
+                             ladder_slot, pos);
+            }
+            ladder_pos = -1;
+            ladder_slot = -1;
+        }
 
         if (snap_slot >= 0 && snap_pos > 0 && pos == snap_pos) {
             if (snapshot_save(snap_slot)) {
@@ -1980,7 +2012,8 @@ GenerateResult DeepSeek4Backend::generate_impl(const GenerateRequest & req,
     int committed = do_prefill(req.prompt, out_io, /*kv_offset=*/0,
                                req.snap_pos, req.snap_slot,
                                prepare_spec,
-                               req.force_exact_prefill);
+                               req.force_exact_prefill,
+                               req.ladder_pos, req.ladder_slot);
     if (committed < 0) {
         result.fail(GenerateErrorCode::PrefillFailed);
         return result;
@@ -1988,6 +2021,7 @@ GenerateResult DeepSeek4Backend::generate_impl(const GenerateRequest & req,
     maybe_log_prefill_fingerprint(last_logits_, committed);
     result.prefill_s = elapsed_s(t0);
     result.snapshot_saved = inline_snapshot_saved_;  // #2: only true on a real save
+    result.ladder_snapshot_saved = ladder_snapshot_saved_;
 
     if (out_io.cancelled) {
         result.succeed();
@@ -2367,6 +2401,7 @@ GenerateResult DeepSeek4Backend::restore_and_generate_impl(
 
     int committed = snap_pos;
     inline_snapshot_saved_ = false;  // do_prefill / the clone branch set it on save
+    ladder_snapshot_saved_ = false;
     const int delta_tokens = std::max(0, prompt_len - snap_pos);
     describe_prefill(result, cfg_.prefill_mode, req.force_exact_prefill,
                      prepare_spec, req.force_ar_decode,
@@ -2377,7 +2412,8 @@ GenerateResult DeepSeek4Backend::restore_and_generate_impl(
         committed = do_prefill(delta, out_io, snap_pos,
                                req.snap_pos, req.snap_slot,
                                prepare_spec,
-                               req.force_exact_prefill);
+                               req.force_exact_prefill,
+                               req.ladder_pos, req.ladder_slot);
         if (committed < 0) {
             result.fail(GenerateErrorCode::PrefillFailed);
             return result;
@@ -2394,6 +2430,7 @@ GenerateResult DeepSeek4Backend::restore_and_generate_impl(
     maybe_log_prefill_fingerprint(last_logits_, committed);
     result.prefill_s = elapsed_s(t0);
     result.snapshot_saved = inline_snapshot_saved_;  // #2: only true on a real save
+    result.ladder_snapshot_saved = ladder_snapshot_saved_;
 
     if (out_io.cancelled) {
         result.succeed();

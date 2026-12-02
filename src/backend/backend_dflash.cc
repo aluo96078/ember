@@ -18,6 +18,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +40,9 @@
 #include "common/sampler.h"
 #include "server/disk_prefix_cache.h"
 #include "server/tokenizer.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
 
 #include <xgrammar/xgrammar.h>
 
@@ -652,6 +656,11 @@ static void build_generate_request(const ember_gen_request *req,
     }
     greq.snap_slot = req->snap_slot;   // inline snapshot for future reuse
     greq.snap_pos  = req->snap_pos;
+    // Checkpoint ladder rung (zero-initialised requests leave it disabled).
+    if (req->ladder_slot >= 0 && req->ladder_pos > 0) {
+        greq.ladder_slot = req->ladder_slot;
+        greq.ladder_pos  = req->ladder_pos;
+    }
 
     // Level-2 thinking force-close: when the reply budget is reached, the
     // backend injects the close sequence (</think>...) so the model writes a
@@ -736,6 +745,7 @@ static ember_gen_result map_generate_result(
     snprintf(r.prefill_reason, sizeof(r.prefill_reason), "%s",
              res.prefill_reason.c_str());
     r.snapshot_saved          = res.snapshot_saved;  // #2: real-save signal
+    r.ladder_saved            = res.ladder_snapshot_saved;
     if (!res.ok()) {
         std::string_view code = res.error_code();
         std::string_view detail = res.error_detail();
@@ -1238,6 +1248,36 @@ static void trace_validation_tokens(
     }
 }
 
+// Copy a snapshot's persisted prompt logits (ds4_snap_logits) to host.
+static bool validation_snapshot_logits(const ModelBackend &be, int slot,
+                                       std::vector<float> &out) {
+    out.clear();
+    auto ref = be.snapshot_ref(slot);
+    if (!ref.ctx) return false;
+    ggml_tensor *t = ggml_get_tensor(ref.ctx, "ds4_snap_logits");
+    if (!t) return false;
+    out.resize((size_t)ggml_nelements(t));
+    ggml_backend_tensor_get(t, out.data(), 0, out.size() * sizeof(float));
+    return !out.empty();
+}
+
+static double validation_logits_maxdiff(const std::vector<float> &a,
+                                        const std::vector<float> &b,
+                                        bool *argmax_equal) {
+    if (argmax_equal) *argmax_equal = false;
+    if (a.empty() || a.size() != b.size()) return -1.0;
+    double md = 0.0;
+    size_t am = 0, bm = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = std::fabs((double)a[i] - (double)b[i]);
+        if (d > md || d != d) md = d;
+        if (a[i] > a[am]) am = i;
+        if (b[i] > b[bm]) bm = i;
+    }
+    if (argmax_equal) *argmax_equal = am == bm;
+    return md;
+}
+
 static bool backend_validate_impl(
         ember_backend *b, const int32_t *prompt, int n_prompt, int n_gen,
         ember_validation_report *report) {
@@ -1319,6 +1359,74 @@ static bool backend_validate_impl(
         report->disk_exact = true;
     }
 
+    // ── Checkpoint ladder ───────────────────────────────────────────────
+    // Cold exact prefill that also parks a mid-prompt rung (deliberately at
+    // an odd position so it straddles compressor windows), then restores
+    // that rung and replays the suffix. Tokens must match the AR baseline;
+    // final prompt logits of the replay are compared bitwise against the
+    // same-split cold run (and, informationally, against the unsplit
+    // baseline in slot 0).
+    report->ladder_exact = true;
+    report->ladder_logit_maxdiff = -1.0;
+    report->ladder_cold_logit_maxdiff = -1.0;
+    if (n_prompt >= 3 && !validation_env_enabled("EMBER_VALIDATE_SKIP_LADDER")) {
+        int lp = (n_prompt / 2) | 1;
+        if (const char *e = std::getenv("EMBER_VALIDATE_LADDER_POS")) {
+            const int v = std::atoi(e);
+            if (v > 0) lp = v;
+        }
+        if (lp >= n_prompt) lp = n_prompt - 1;
+        constexpr int kRung = 60, kFull = 61, kReplay = 62;
+        report->ladder_checked = true;
+        report->ladder_pos = lp;
+        GenerateRequest lad = ar;
+        lad.snap_slot = kFull;
+        lad.snap_pos = n_prompt;
+        lad.ladder_slot = kRung;
+        lad.ladder_pos = lp;
+        GenerateResult lad_res = b->be->generate(lad, io);
+        trace_validation_tokens("ladder_cold", lad_res.tokens);
+        const bool rung_ok =
+            lad_res.ok() && lad_res.ladder_snapshot_saved &&
+            lad_res.snapshot_saved && b->be->snapshot_used(kRung) &&
+            b->be->snapshot_cur_pos(kRung) == lp;
+        GenerateResult rep_res;
+        if (rung_ok) {
+            GenerateRequest rep = ar;
+            rep.snap_slot = kReplay;
+            rep.snap_pos = n_prompt;
+            rep_res = b->be->restore_and_generate(kRung, rep, io);
+            trace_validation_tokens("ladder_replay", rep_res.tokens);
+        }
+        report->ladder_tokens = (int)rep_res.tokens.size();
+        report->ladder_exact =
+            rung_ok && rep_res.ok() && rep_res.snapshot_saved &&
+            validation_tokens_equal(baseline.tokens, lad_res.tokens, report) &&
+            validation_tokens_equal(baseline.tokens, rep_res.tokens, report);
+        std::vector<float> lg_base, lg_full, lg_rep;
+        bool am_split = false, am_cold = false;
+        if (rung_ok && rep_res.ok() &&
+            validation_snapshot_logits(*b->be, 0, lg_base) &&
+            validation_snapshot_logits(*b->be, kFull, lg_full) &&
+            validation_snapshot_logits(*b->be, kReplay, lg_rep)) {
+            report->ladder_logit_maxdiff =
+                validation_logits_maxdiff(lg_full, lg_rep, &am_split);
+            report->ladder_cold_logit_maxdiff =
+                validation_logits_maxdiff(lg_base, lg_rep, &am_cold);
+        }
+        report->ladder_logits_exact = report->ladder_logit_maxdiff == 0.0;
+        std::fprintf(stderr,
+                     "[ember-validate] ladder: pos=%d rung_saved=%d "
+                     "tokens_exact=%d split_logit_maxdiff=%.6g "
+                     "(argmax_eq=%d) cold_logit_maxdiff=%.6g (argmax_eq=%d)\n",
+                     lp, rung_ok ? 1 : 0, report->ladder_exact ? 1 : 0,
+                     report->ladder_logit_maxdiff, am_split ? 1 : 0,
+                     report->ladder_cold_logit_maxdiff, am_cold ? 1 : 0);
+        b->be->snapshot_free(kRung);
+        b->be->snapshot_free(kFull);
+        b->be->snapshot_free(kReplay);
+    }
+
     report->batch_exact = true;
     if (b->batch_sessions > 1 && b->coordinator) {
         report->batch_checked = true;
@@ -1391,6 +1499,7 @@ static bool backend_validate_impl(
                  speculative.ok() &&
                  report->spec_exact &&
                  (!report->disk_checked || report->disk_exact) &&
+                 (!report->ladder_checked || report->ladder_exact) &&
                  (!report->batch_checked || report->batch_exact) &&
                  required_batch_spec_ran;
     if (!restored_speculative.ok() || !speculative.ok()) {
@@ -1407,7 +1516,7 @@ static bool backend_validate_impl(
                       "%d/%d rows",
                       report->batch_spec_rows, report->batch_rows);
     } else if (!report->spec_exact || !report->disk_exact ||
-               !report->batch_exact) {
+               !report->ladder_exact || !report->batch_exact) {
         std::snprintf(report->detail, sizeof(report->detail),
                       "token mismatch at %d: expected=%d actual=%d",
                       report->mismatch_index, report->expected_token,

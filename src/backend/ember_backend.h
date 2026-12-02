@@ -115,6 +115,11 @@ typedef struct {
     int                restore_slot;  // -1 = fresh prefill
     int                snap_slot;     // -1 = no snapshot
     int                snap_pos;      // prefix length to snapshot
+    // Checkpoint ladder：prefill 途中額外保存的完整快照（System+Tools 錨點）。
+    // 只有 ladder_slot >= 0 且 0 < ladder_pos < snap_pos（或沒有主快照）時生效；
+    // 零初始化（ladder_pos = 0）即為停用，舊呼叫端不受影響。
+    int                ladder_slot;
+    int                ladder_pos;
     ember_token_cb     on_token;
     ember_keepalive_cb on_prefill;
     void              *ud;
@@ -156,6 +161,9 @@ typedef struct {
     // req->snap_slot. The server commits its logical prefix entry only when set,
     // so a failed backend save can't poison the cache (#2).
     bool   snapshot_saved;
+    // True iff THIS generation persisted the ladder checkpoint into
+    // req->ladder_slot（同 snapshot_saved 的提交規則）。
+    bool   ladder_saved;
     // Resident heterogeneous-pipeline timing. All fields are zero for ordinary
     // AR and monolithic DSpark. Age includes overlap; block is only the wait
     // exposed when the session reaches target verification.
@@ -229,6 +237,14 @@ typedef struct {
     int32_t actual_token;
     double spec_accept_rate;
     double batch_spec_accept_rate;
+    // Checkpoint ladder：冷算途中保存 rung → 還原 rung → replay 後綴。
+    bool   ladder_checked;
+    bool   ladder_exact;          // 產生的 token 與 AR baseline 完全一致
+    bool   ladder_logits_exact;   // replay 與同切分冷算的 prompt logits 位元一致
+    int    ladder_pos;
+    int    ladder_tokens;
+    double ladder_logit_maxdiff;       // replay vs 同切分冷算（-1 = 未比較）
+    double ladder_cold_logit_maxdiff;  // replay vs 未切分 baseline（參考用）
     char   detail[192];
 } ember_validation_report;
 

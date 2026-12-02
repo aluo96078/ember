@@ -110,6 +110,8 @@ private:
     // request's snap_slot; surfaced into GenerateResult::snapshot_saved so the
     // server only commits its logical prefix entry on a real save (see #2).
     bool                   inline_snapshot_saved_ = false;
+    // Checkpoint-ladder rung persisted by the last do_prefill (ember).
+    bool                   ladder_snapshot_saved_ = false;
 
     // DSpark speculative decode (opt-in: DFLASH_DS4_SPEC=1 + DFLASH_DS4_DRAFT=<gguf>).
     bool                           spec_enabled_ = false;
@@ -150,7 +152,8 @@ private:
                    int kv_offset = 0,
                    int snap_pos = -1, int snap_slot = -1,
                    bool allow_spec_capture = true,
-                   bool force_exact_prefill = false);
+                   bool force_exact_prefill = false,
+                   int ladder_pos = -1, int ladder_slot = -1);
 
     // Autoregressive decode loop.
     // resume_from: number of tokens already present in `out_tokens` (and

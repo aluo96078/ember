@@ -128,6 +128,12 @@ struct GenerateRequest {
     // Optional inline-snap: snapshot at this position after prefill.
     int                        snap_pos    = -1;
     int                        snap_slot   = -1;
+    // Optional checkpoint-ladder rung (ember): a second full snapshot taken
+    // during the same prefill at ladder_pos (e.g. the System+Tools anchor).
+    // Rolling SWA/compressor/HC state cannot be truncated back from a longer
+    // snapshot, so earlier rungs must be captured as prefill passes them.
+    int                        ladder_pos  = -1;
+    int                        ladder_slot = -1;
     // Optional token callback for streaming. When set, backends call this
     // for each committed token. If it returns false, generation aborts
     // immediately. This is the primary mechanism for client-disconnect
@@ -266,6 +272,8 @@ struct GenerateResult {
     // alone poisons the cache (a later lookup reports a hit the backend can't
     // honor, forcing a full re-prefill with no repair snapshot reserved).
     bool                       snapshot_saved = false;
+    // Same contract as snapshot_saved, for GenerateRequest::ladder_slot.
+    bool                       ladder_snapshot_saved = false;
 
     bool ok() const {
         return !error.has_value();
@@ -409,6 +417,8 @@ struct ModelBackend {
         // The AR retry re-runs prefill and re-saves the inline snapshot, but OR
         // the flags so a snapshot written on the first (spec) attempt is kept.
         retry.snapshot_saved = first.snapshot_saved || retry.snapshot_saved;
+        retry.ladder_snapshot_saved =
+            first.ladder_snapshot_saved || retry.ladder_snapshot_saved;
         return retry;
     }
 

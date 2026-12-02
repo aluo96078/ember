@@ -33,7 +33,44 @@ typedef struct {
     int      len;
     int      slot;     // backend snapshot slot holding this prefix's KV
     int64_t  lru;      // higher = more recently used
+    // Checkpoint-ladder rung（System + Tools 錨點）。被保護不參與一般 LRU 淘汰：
+    // 只有在沒有任何非錨點候選時才會被淘汰，且同時最多保護 anchor_protect_max
+    // 份（超過時最舊的錨點降級為一般 entry）。
+    bool     anchor;
 } ember_kv_entry;
+
+// 淘汰原因（供 kv reuse 日誌診斷用）。
+typedef enum {
+    EMBER_KV_EVICT_NONE = 0,
+    EMBER_KV_EVICT_LEAF_LRU,      // 一般情況：最久未用的葉節點
+    EMBER_KV_EVICT_ANCESTOR_LRU,  // 全部都是祖先：退而求其次淘汰最舊的祖先
+    EMBER_KV_EVICT_ANCHOR_LRU,    // 只剩錨點可淘汰（容量極端不足）
+} ember_kv_evict_reason;
+
+// 提示詞中某位置所在的結構區域（只用 special token 判斷，不讀原文）。
+typedef enum {
+    EMBER_KV_REGION_NONE = 0,     // 沒有分歧（完全覆蓋）或無法判定
+    EMBER_KV_REGION_SYSTEM,       // 第一個 User 標記之前：system + tools
+    EMBER_KV_REGION_USER,
+    EMBER_KV_REGION_TOOL,         // User 區塊內的 <tool_result>
+    EMBER_KV_REGION_ASSISTANT,
+} ember_kv_region;
+
+const char *ember_kv_region_name(ember_kv_region r);
+const char *ember_kv_evict_reason_name(ember_kv_evict_reason r);
+
+// 與目前所有 RAM entry 比對的最長共同前綴（LCP）診斷。
+typedef struct {
+    int n_entries;        // 參與比對的 entry 數
+    int best_lcp;         // 所有 entry 中最長的共同前綴長度
+    int best_lcp_len;     // 該 entry 自身的長度
+    int best_lcp_slot;    // 該 entry 的 slot（-1 表示沒有 entry）
+    int diverge_pos;      // 首次分歧的 token 位置；-1 = 該 entry 完全是前綴
+    ember_kv_region diverge_region;  // 分歧點所在區域
+    int sys_anchor;       // 本提示詞的 System+Tools 錨點位置（-1 = 無）
+    bool anchor_cached;   // 是否已有恰好覆蓋 sys_anchor 的錨點 entry
+} ember_kv_diag;
+
 
 typedef struct {
     ember_kv_entry entries[EMBER_KV_MAX_SLOTS];
@@ -48,6 +85,16 @@ typedef struct {
     int32_t        user_tok;
     int32_t        assistant_tok;
     int32_t        eos_tok;      // turn separator
+    // Checkpoint ladder：同時被保護的 System+Tools 錨點上限（0 = 不保護）。
+    int            anchor_protect_max;
+    // <tool_result> 的 token 序列（可選；用於分歧區域判定，NULL = 不判定 TOOL）。
+    int32_t        tool_open_ids[8];
+    int            n_tool_open_ids;
+    // 最近一次 ember_kv_reserve() 的淘汰資訊（無淘汰時 reason = NONE）。
+    ember_kv_evict_reason last_evict_reason;
+    int            last_evict_len;
+    int            last_evict_slot;
+    bool           last_evict_anchor;
 } ember_kv_cache;
 
 void ember_kv_init(ember_kv_cache *c, int cap_slots, int32_t user_tok,
@@ -86,5 +133,31 @@ void ember_kv_release(ember_kv_cache *c, int slot);
 // invalid entry or allocation failure; the slot remains uncached logically.
 bool ember_kv_commit(ember_kv_cache *c, int slot,
                      const int32_t *prompt, int cut);
+// 同上，但可標記為 checkpoint-ladder 錨點（淘汰保護）。
+bool ember_kv_commit_ex(ember_kv_cache *c, int slot,
+                        const int32_t *prompt, int cut, bool anchor);
+
+// ── Checkpoint ladder ────────────────────────────────────────────────────
+// System+Tools 錨點：第一個 User 標記的位置（[0,pos) = BOS + system + tools）。
+// 新對話、compaction 後的請求、或中段被改寫的歷史都共用這段前綴。
+// 位置 < anchor_min 時回傳 -1。
+int ember_kv_sys_anchor(const ember_kv_cache *c, const int32_t *prompt, int n);
+
+// 本次請求是否需要在 prefill 途中額外存一個「階梯」檢查點（System+Tools 錨點）。
+// 條件：錨點存在、比 restore_len 長（尚未被覆蓋）、比主快照 snap_cut 短
+// （snap_cut <= 0 視為沒有主快照）。回傳錨點位置或 -1。
+int ember_kv_ladder_cut(const ember_kv_cache *c, const int32_t *prompt, int n,
+                        int restore_len, int snap_cut);
+
+// 設定 <tool_result> 的 token 序列（最多 8 個 token；超過則停用 TOOL 判定）。
+void ember_kv_set_tool_open(ember_kv_cache *c, const int32_t *ids, int n);
+
+// 判定 prompt[pos] 所在的結構區域。
+ember_kv_region ember_kv_region_at(const ember_kv_cache *c,
+                                   const int32_t *prompt, int n, int pos);
+
+// LCP 診斷（不修改 LRU）。
+void ember_kv_diagnose(const ember_kv_cache *c, const int32_t *prompt, int n,
+                       ember_kv_diag *out);
 
 #endif  // EMBER_KV_CACHE_H
