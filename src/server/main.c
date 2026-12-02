@@ -4189,7 +4189,8 @@ static int run_backend_validation(ember_backend *be, const char *path,
         "\"ladder\":{\"checked\":%s,\"exact\":%s,\"pos\":%d,\"tokens\":%d,"
         "\"logits_exact\":%s,\"split_logit_maxdiff\":%.6g,"
         "\"cold_logit_maxdiff\":%.6g,\"cold_logits_exact\":%s,"
-        "\"spec_short_suffix\":{\"checked\":%s,\"spec_ran\":%s,\"ok\":%s}},"
+        "\"spec_short_suffix\":{\"checked\":%s,\"spec_ran\":%s,"
+        "\"window_fallback\":%s,\"ok\":%s}},"
         "\"mismatch\":{\"index\":%d,\"expected\":%d,\"actual\":%d},"
         "\"detail\":",
         report.ok ? "true" : "false", n_prompt, n_gen,
@@ -4212,6 +4213,7 @@ static int run_backend_validation(ember_backend *be, const char *path,
         report.ladder_cold_logits_exact ? "true" : "false",
         report.ladder_spec_checked ? "true" : "false",
         report.ladder_spec_ran ? "true" : "false",
+        report.ladder_spec_window_fallback ? "true" : "false",
         report.ladder_spec_ok ? "true" : "false",
         report.mismatch_index, report.expected_token, report.actual_token);
     ember_json_escape(&out, report.detail);

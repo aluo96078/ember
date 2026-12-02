@@ -2402,6 +2402,7 @@ GenerateResult DeepSeek4Backend::restore_and_generate_impl(
         if (ds4_restored_spec_window_partial(restored_rows, snap_pos,
                                              prompt_len, w_.n_swa)) {
             spec_window_ok = false;
+            result.spec_window_incomplete_fallback = true;
             std::fprintf(stderr,
                          "[ds4-spec] restored feature window incomplete "
                          "(rows=%d snap_pos=%d prompt=%d n_swa=%d) -> "

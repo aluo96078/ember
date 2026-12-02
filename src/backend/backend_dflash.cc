@@ -1376,6 +1376,7 @@ static bool backend_validate_impl(
         constexpr int kRung = 60, kFull = 61, kReplay = 62;
         report->ladder_checked = true;
         report->ladder_pos = lp;
+        report->ladder_spec_ok = false;
         GenerateRequest lad = ar;
         lad.snap_slot = kFull;
         lad.snap_pos = n_prompt;
@@ -1400,10 +1401,14 @@ static bool backend_validate_impl(
         // baseline it must also match in exact mode; with an approximate
         // configured prefill a different chunk split may legitimately move
         // numerics, so that comparison is reported (cold_logits_exact) only.
+        // Only relax the unsplit-baseline token comparison when the actual
+        // prefill mode is approximate (e.g. sparse); configured exact mode
+        // still enforces full parity against the unsplit baseline.
+        const bool exact_prefill_active = (baseline.prefill_mode == "exact");
         report->ladder_exact =
             rung_ok && rep_res.ok() && rep_res.snapshot_saved &&
             validation_tokens_equal(lad_res.tokens, rep_res.tokens, report) &&
-            (configured_prefill ||
+            (!exact_prefill_active ||
              validation_tokens_equal(baseline.tokens, lad_res.tokens, report));
         std::vector<float> lg_base, lg_full, lg_rep;
         const bool read_ok = rung_ok && rep_res.ok() &&
@@ -1458,8 +1463,16 @@ static bool backend_validate_impl(
             ember_validation_report scratch = *report;
             report->ladder_spec_checked = true;
             report->ladder_spec_ran = res2.spec_decode_ran;
+            report->ladder_spec_window_fallback =
+                res2.spec_window_incomplete_fallback;
+            // When DSpark is active for this validation run (spec_checked),
+            // require explicit attribution that the fallback fired because of
+            // the incomplete feature window rather than unrelated gating.
+            const bool fallback_attributed =
+                !report->spec_checked || res2.spec_window_incomplete_fallback;
             report->ladder_spec_ok =
                 base2.ok() && res2.ok() && !res2.spec_decode_ran &&
+                fallback_attributed &&
                 validation_tokens_equal(base2.tokens, res2.tokens, &scratch);
         }
         std::fprintf(stderr,
@@ -1467,13 +1480,15 @@ static bool backend_validate_impl(
                      "tokens_exact=%d logits_read=%d split_logit_maxdiff=%.6g "
                      "(finite=%d argmax_eq=%d exact=%d) "
                      "cold_logit_maxdiff=%.6g (argmax_eq=%d exact=%d) "
-                     "spec_short_suffix: checked=%d spec_ran=%d ok=%d\n",
+                     "spec_short_suffix: checked=%d spec_ran=%d "
+                     "window_fallback=%d ok=%d\n",
                      lp, rung_ok ? 1 : 0, report->ladder_exact ? 1 : 0,
                      read_ok ? 1 : 0, split.maxdiff, split.finite ? 1 : 0,
                      split.argmax_eq ? 1 : 0, split.exact ? 1 : 0,
                      cold.maxdiff, cold.argmax_eq ? 1 : 0, cold.exact ? 1 : 0,
                      report->ladder_spec_checked ? 1 : 0,
                      report->ladder_spec_ran ? 1 : 0,
+                     report->ladder_spec_window_fallback ? 1 : 0,
                      report->ladder_spec_ok ? 1 : 0);
         b->be->snapshot_free(kRung);
         b->be->snapshot_free(kFull);
@@ -1554,7 +1569,7 @@ static bool backend_validate_impl(
                  (!report->disk_checked || report->disk_exact) &&
                  (!report->ladder_checked ||
                   (report->ladder_exact && report->ladder_logits_exact &&
-                   report->ladder_spec_ok)) &&
+                   report->ladder_spec_checked && report->ladder_spec_ok)) &&
                  (!report->batch_checked || report->batch_exact) &&
                  required_batch_spec_ran;
     if (!restored_speculative.ok() || !speculative.ok()) {
@@ -1576,13 +1591,20 @@ static bool backend_validate_impl(
                       "ladder replay logits not bitwise exact "
                       "(split maxdiff=%.6g; -1 = logits unreadable)",
                       report->ladder_logit_maxdiff);
-    } else if (report->ladder_checked && !report->ladder_spec_ok &&
+    } else if (report->ladder_checked &&
+               (!report->ladder_spec_checked || !report->ladder_spec_ok) &&
                report->ladder_exact) {
-        std::snprintf(report->detail, sizeof(report->detail),
-                      "ladder rung + short suffix: %s",
-                      report->ladder_spec_ran
-                          ? "DSpark ran on a truncated feature window"
-                          : "tokens differ from cold AR baseline");
+        std::snprintf(
+            report->detail, sizeof(report->detail),
+            "ladder rung + short suffix: %s",
+            !report->ladder_spec_checked
+                ? "short-suffix leg did not execute"
+                : report->ladder_spec_ran
+                      ? "DSpark ran on a truncated feature window"
+                      : (report->spec_checked &&
+                         !report->ladder_spec_window_fallback)
+                            ? "AR fallback did not attribute incomplete feature window"
+                            : "tokens differ from cold AR baseline");
     } else if (!report->spec_exact || !report->disk_exact ||
                !report->ladder_exact || !report->batch_exact) {
         std::snprintf(report->detail, sizeof(report->detail),

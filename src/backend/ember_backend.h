@@ -249,6 +249,7 @@ typedef struct {
     // 早期 rung + 短且不同的 suffix 走 DSpark 路徑：必須退回 AR 且與冷算一致。
     bool   ladder_spec_checked;
     bool   ladder_spec_ran;
+    bool   ladder_spec_window_fallback;
     bool   ladder_spec_ok;
     char   detail[192];
 } ember_validation_report;

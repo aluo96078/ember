@@ -253,6 +253,10 @@ struct GenerateResult {
     float                      accept_rate     = 0.0f;
     // True when spec decode actually ran (accept_rate==0 still needs a bandit update).
     bool                       spec_decode_ran = false;
+    // True when restore_and_generate fell back to target-only AR specifically
+    // because the restored snapshot plus suffix yielded an incomplete DSpark
+    // feature window.
+    bool                       spec_window_incomplete_fallback = false;
     // Resident XDNA proposal-pipeline attribution. These are zero for ordinary
     // AR and monolithic DSpark. Provider age includes hidden overlap; provider
     // block is the portion paid on this request's critical path.
